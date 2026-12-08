@@ -43,6 +43,7 @@ def register_free_game_routes(app: web.Application, settings: Settings) -> None:
         (assets / "index.html").read_text(encoding="utf-8"),
         captcha=False,
         free_game_selection=settings.free_game_selection_enabled,
+        local_replay=settings.local_game_experiment_enabled,
     ).replace(
         "/test/game/assets/",
         f"{prefix}/assets/",
@@ -247,6 +248,20 @@ def register_free_game_routes(app: web.Application, settings: Settings) -> None:
 
     if settings.free_game_selection_enabled:
         register_frog_socket(app, settings, redis, socket_command, free_game=True)
+
+    if settings.local_game_experiment_enabled:
+        from tg_drop_bot.services.local_replay import register_local_replay
+
+        async def local_start(data: dict, _user: dict) -> dict:
+            if data["game"] == "invaders":
+                return new_invaders({}, 0, time.time(), data["difficulty"])
+            game = await generator.generate({}, 0, data["difficulty"], relaxed=True)
+            return {k: v for k, v in game.items() if k not in ("user", "moves", "giveaway_id")}
+
+        async def local_finish(_record: dict, _result: dict) -> dict:
+            return {}
+
+        register_local_replay(app, settings, redis, prefix, local_start, local_finish, free=True)
 
     async def cleanup(_app: web.Application) -> None:
         await redis.aclose()

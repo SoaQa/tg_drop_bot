@@ -4,6 +4,7 @@ COPY frontend/package*.json ./
 RUN npm ci
 COPY frontend/src.jsx frontend/wind.mjs frontend/beacon.mjs frontend/lasers.mjs frontend/game_runtime.mjs ./
 COPY frontend/live_game.mjs frontend/invaders.jsx frontend/invaders_runtime.mjs ./
+COPY frontend/local_engine.mjs frontend/local_games.jsx frontend/local_draw.mjs ./
 RUN npm run build
 
 FROM ghcr.io/astral-sh/uv:0.6.1-python3.12-bookworm AS builder
@@ -19,7 +20,13 @@ COPY . .
 COPY --from=frontend /src/tg_drop_bot/static/frog/assets/app.js /app/src/tg_drop_bot/static/frog/assets/app.js
 RUN uv sync --frozen --no-dev
 
+FROM node:22-bookworm-slim AS node_runtime
+
 FROM python:3.12-slim
+
+COPY --from=node_runtime /usr/local/bin/node /usr/local/bin/node
+RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* && node --version
 
 WORKDIR /app
 ENV PATH="/app/.venv/bin:$PATH"

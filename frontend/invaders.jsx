@@ -12,7 +12,7 @@ const stars=Array.from({length:64},(_,i)=>[(i*137+17)%W,(i*i*43+53)%H,i%9===0]);
 const preview={ship:160,shipY:342,shipSpeed:182,lives:3,aliens:Array.from({length:10},(_,i)=>[i,96+(i%5)*32,49+Math.floor(i/5)*25]),shots:[]};
 const statusText={lost:'Корабль сбит. Попробуйте ещё раз.',expired:'Время вышло. Можно начать заново.'};
 
-function drawArena(canvas,state,ship,age,muzzle){
+export function drawArena(canvas,state,ship,age,muzzle){
  const ctx=canvas.getContext('2d');
  ctx.fillStyle='#0a111d';ctx.fillRect(0,0,W,H);
  for(const [x,y,bright] of stars){ctx.fillStyle=bright?'#8fa4ba':'#304057';ctx.fillRect(x,y,bright?2:1,bright?2:1);}

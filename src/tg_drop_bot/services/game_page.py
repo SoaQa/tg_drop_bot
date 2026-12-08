@@ -21,8 +21,11 @@ def render_game_page(
     template: str, *, captcha: bool, live_transport: bool = False, mode_selection: bool = False,
     game_selection: bool = False,
     free_game_selection: bool = False,
+    local_replay: bool = False,
 ) -> str:
     metadata = f'<meta name="game-client-version" content="{__version__}">'
+    if local_replay:
+        metadata += '<meta name="local-game-protocol" content="replay-v1">'
     if not captcha and free_game_selection:
         metadata += '<meta name="free-game-selection" content="enabled">'
         template = template.replace('<title>Лягушка на дороге</title>', '<title>Мини-игры</title>')

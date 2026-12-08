@@ -5,6 +5,7 @@ import {drawBeacon} from './beacon.mjs';
 import {drawLaser} from './lasers.mjs';
 import {liveGame} from './live_game.mjs';
 import {Invaders} from './invaders.jsx';
+import {LocalGames} from './local_games.jsx';
 import {clockElapsed,syncClock,collisionHint,HOP_COOLDOWN_MS,HOP_ANIMATION_MS,visualRow,hopUnapplied,reconcileHop,vehiclePosition,vehicleStyle} from './game_runtime.mjs';
 
 const tg=window.Telegram?.WebApp;
@@ -386,4 +387,6 @@ function CaptchaPicker(){
  </div>;
 }
 
-createRoot(document.getElementById('root')).render(gameSelection?<CaptchaPicker/>:<App/>);
+createRoot(document.getElementById('root')).render(
+ document.querySelector('meta[name="local-game-protocol"]')?.content==='replay-v1'?<LocalGames/>:
+ gameSelection?<CaptchaPicker/>:<App/>);

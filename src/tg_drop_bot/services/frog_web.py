@@ -95,6 +95,7 @@ def register_game_routes(
         live_transport=settings.frog_live_transport_enabled,
         mode_selection=choose_mode,
         game_selection=choose_game,
+        local_replay=settings.local_game_experiment_enabled,
     ).replace(
         "/test/game/assets/",
         f"{prefix}/assets/",
@@ -417,7 +418,10 @@ def register_game_routes(
 
     async def locked(
         action: str, data: dict, user: dict, *, connection: str | None = None,
+        local_bridge: bool = False,
     ) -> dict:
+        if settings.local_game_experiment_enabled and not local_bridge and action != "options":
+            raise web.HTTPConflict(text="Откройте новую локальную игру из бота.")
         uid = user["id"]
         live = connection is not None
         persisted_start = False
@@ -807,3 +811,44 @@ def register_game_routes(
     app.router.add_static(f"{prefix}/assets/", assets / "assets")
     if settings.frog_live_transport_enabled:
         register_frog_socket(app, settings, redis, locked)
+
+    if settings.local_game_experiment_enabled:
+        from tg_drop_bot.services.local_replay import register_local_replay
+
+        async def local_start(data: dict, user: dict) -> dict:
+            token = await redis.get(f"frog:current:{user['id']}")
+            raw = await redis.get(f"frog:session:{token}") if token else None
+            previous = json.loads(raw) if raw else None
+            if previous and previous["status"] == "playing":
+                previous.update(status="abandoned", checked=time.time())
+                await prepare_result(previous)
+                await persist(previous, token)
+            await locked(
+                "start", data, user, connection=secrets.token_urlsafe(24), local_bridge=True,
+            )
+            token = await redis.get(f"frog:current:{user['id']}")
+            raw = await redis.get(f"frog:session:{token}")
+            if raw is None:
+                raise ValueError("missing game")
+            game = json.loads(raw)
+            if game["status"] != "playing" or game["giveaway_id"] != data["giveaway"]:
+                raise web.HTTPConflict(text="Партия уже завершена. Выберите другую игру или режим.")
+            game["local_token"] = token
+            return game
+
+        async def local_finish(record: dict, result: dict) -> dict:
+            game = record["source"]
+            token = game["local_token"]
+            if await redis.get(f"frog:current:{game['user']['id']}") != token:
+                raise web.HTTPConflict(text="Партия заменена в другом окне.")
+            game.update(status=result["status"], checked=record["issued"] + result["tick"] / 30,
+                        local_replay=True, moves=[{"t": a[0] / 30, "input": a[1:]}
+                                                  for a in record["actions"]])
+            if result.get("checkpointReached"):
+                game["checkpoint_reached"] = True
+            await prepare_result(game)
+            await persist(game, token)
+            return ({"registration": await registration_status(game)}
+                    if game["status"] == "won" and not game.get("ranking_only") else {})
+
+        register_local_replay(app, settings, redis, prefix, local_start, local_finish, free=False)
