@@ -113,6 +113,7 @@ async def finish_game_job(
                 payload={
                     "seconds": round(checked - started, 2),
                     "difficulty": result.get("difficulty"),
+                    "game": audit.payload.get("game", "frog"),
                 },
             )
         )
@@ -126,8 +127,8 @@ async def finish_game_job(
             completed_at,
         )
     close_flow(flow)
-    return (
-        "Лягушка добралась! Ваше участие засчитано."
-        if registration.created
-        else "Ваше участие уже засчитано."
-    )
+    if not registration.created:
+        return "Ваше участие уже засчитано."
+    if audit.payload.get("game") == "invaders":
+        return "Космический бой пройден! Ваше участие засчитано."
+    return "Лягушка добралась! Ваше участие засчитано."

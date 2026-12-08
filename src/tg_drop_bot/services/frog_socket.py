@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import secrets
 import time
@@ -48,7 +50,12 @@ def game_origin(url: str) -> str:
 
 
 def register_frog_socket(
-    app: web.Application, settings: Settings, redis: Redis, command: GameCommand,
+    app: web.Application,
+    settings: Settings,
+    redis: Redis,
+    command: GameCommand,
+    *,
+    free_game: bool = False,
 ) -> None:
     origin = game_origin(settings.webhook_url)
     active: set[web.WebSocketResponse] = set()
@@ -63,7 +70,10 @@ def register_frog_socket(
         if len(active) >= MAX_CONNECTIONS:
             raise web.HTTPServiceUnavailable()
         socket = web.WebSocketResponse(
-            heartbeat=10, receive_timeout=35, max_msg_size=MAX_GAME_BODY, compress=False,
+            heartbeat=10,
+            receive_timeout=35,
+            max_msg_size=MAX_GAME_BODY,
+            compress=False,
         )
         active.add(socket)
         try:
@@ -97,7 +107,12 @@ def register_frog_socket(
                     action = data.get("action")
                     if action in ("start", "resume"):
                         gid = data.get("giveaway")
-                        if type(gid) is not int or not 0 < gid < 2**31:
+                        valid_gid = (
+                            (type(gid) is int and gid == 0)
+                            if free_game
+                            else (type(gid) is int and 0 < gid < 2**31)
+                        )
+                        if not valid_gid:
                             raise ValueError("invalid giveaway")
                         data["clientVersion"] = hello["clientVersion"]
                     elif action == "move":
@@ -105,8 +120,22 @@ def register_frog_socket(
                             raise ValueError("invalid move")
                     elif action != "sync" or not bound:
                         raise ValueError("invalid action")
-                    await quota(redis, f"frog:rate:{uid}:{int(time.time()) // 10}", 100, 20)
-                    async with redis.lock(f"frog:lock:{uid}", timeout=30, blocking_timeout=2):
+                    owner = (
+                        hmac.new(
+                            settings.app_secret_key.encode(),
+                            str(uid).encode(),
+                            hashlib.sha256,
+                        ).hexdigest()
+                        if free_game
+                        else str(uid)
+                    )
+                    namespace = "freefrog" if free_game else "frog"
+                    await quota(
+                        redis, f"{namespace}:rate:{owner}:{int(time.time()) // 10}", 100, 20
+                    )
+                    async with redis.lock(
+                        f"{namespace}:lock:{owner}", timeout=30, blocking_timeout=2
+                    ):
                         state = await command(action, data, user, connection=connection)
                     bound = True
                     await socket.send_json({"type": "state", "action": action, "state": state})
@@ -116,8 +145,10 @@ def register_frog_socket(
                 except web.HTTPException as exc:
                     await socket.send_json(
                         {
-                            "type": "error", "action": action,
-                            "status": exc.status, "message": exc.text,
+                            "type": "error",
+                            "action": action,
+                            "status": exc.status,
+                            "message": exc.text,
                         }
                     )
                 except (RedisError, TimeoutError):
@@ -130,4 +161,5 @@ def register_frog_socket(
         return socket
 
     app.on_shutdown.append(shutdown)
-    app.router.add_get(f"{settings.frog_game_path}/live", handler)
+    prefix = settings.free_game_path if free_game else settings.frog_game_path
+    app.router.add_get(f"{prefix}/live", handler)

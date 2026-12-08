@@ -15,6 +15,7 @@ from redis.exceptions import RedisError
 
 from tg_drop_bot.config import Settings
 from tg_drop_bot.services.frog import public_game, validate_init_data
+from tg_drop_bot.services.frog_socket import register_frog_socket
 from tg_drop_bot.services.game_page import render_game_page, require_current_game_client
 from tg_drop_bot.services.game_runtime import (
     execute_command,
@@ -22,6 +23,12 @@ from tg_drop_bot.services.game_runtime import (
     quota,
     read_game_request,
     store_game,
+)
+from tg_drop_bot.services.invaders import (
+    advance_invaders,
+    new_invaders,
+    public_invaders,
+    read_intent,
 )
 
 
@@ -35,6 +42,7 @@ def register_free_game_routes(app: web.Application, settings: Settings) -> None:
     html = render_game_page(
         (assets / "index.html").read_text(encoding="utf-8"),
         captcha=False,
+        free_game_selection=settings.free_game_selection_enabled,
     ).replace(
         "/test/game/assets/",
         f"{prefix}/assets/",
@@ -74,6 +82,8 @@ def register_free_game_routes(app: web.Application, settings: Settings) -> None:
         current = f"freefrog:current:{owner}"
         if action == "start":
             require_current_game_client(data)
+            if data.get("game", "frog") != "frog":
+                raise ValueError("unsupported HTTP game")
             difficulty = data.get("difficulty", "easy")
             if difficulty not in ("easy", "hard"):
                 raise ValueError("invalid difficulty")
@@ -81,6 +91,7 @@ def register_free_game_routes(app: web.Application, settings: Settings) -> None:
             previous = await redis.get(current)
             if previous:
                 await redis.delete(f"freefrog:session:{previous}")
+            await redis.delete(f"freefrog:terminal:{owner}")
             game = await generator.generate({}, 0, difficulty)
             for key in ("user", "giveaway_id", "moves"):
                 game.pop(key, None)
@@ -121,6 +132,8 @@ def register_free_game_routes(app: web.Application, settings: Settings) -> None:
             game = json.loads(raw)
             if game["owner"] != owner:
                 raise ValueError("wrong owner")
+            if game.get("game") == "invaders":
+                raise ValueError("use the game socket")
             if now >= game["started"] + 120:
                 game["status"] = "expired"
             game = await execute_command(
@@ -156,6 +169,84 @@ def register_free_game_routes(app: web.Application, settings: Settings) -> None:
             },
             headers={"Cache-Control": "no-store"},
         )
+
+    async def socket_command(
+        action: str,
+        data: dict,
+        user: dict,
+        *,
+        connection: str | None = None,
+    ) -> dict:
+        if connection is None:
+            raise ValueError("missing connection")
+        owner = hmac.new(
+            settings.app_secret_key.encode(),
+            str(user["id"]).encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        current, terminal = f"freefrog:current:{owner}", f"freefrog:terminal:{owner}"
+        now = time.time()
+        if action == "start":
+            require_current_game_client(data)
+            difficulty = data.get("difficulty", "easy")
+            if data.get("game") != "invaders" or difficulty not in ("easy", "hard"):
+                raise ValueError("invalid game")
+            await quota(redis, f"freefrog:start:{owner}:{int(now) // 60}", 20, 120)
+            previous = await redis.get(current)
+            if previous:
+                await redis.delete(f"freefrog:session:{previous}")
+            await redis.delete(terminal)
+            game = new_invaders({}, 0, now, difficulty)
+            for key in ("user", "giveaway_id", "moves"):
+                game.pop(key, None)
+            game.update(owner=owner, connection=connection, flow_expires_at=now + 120)
+            token = secrets.token_urlsafe(32)
+        else:
+            token = await redis.get(current)
+            raw = await redis.get(f"freefrog:session:{token}") if token else None
+            if raw is None:
+                receipt = await redis.get(terminal) if action == "resume" else None
+                if receipt:
+                    return json.loads(receipt)
+                raise web.HTTPConflict(text="Партия завершена. Начните новую игру.")
+            game = json.loads(raw)
+            if game.get("owner") != owner or game.get("game") != "invaders":
+                raise ValueError("wrong game")
+            if action == "resume":
+                game["connection"] = connection
+            elif game["connection"] != connection:
+                raise web.HTTPConflict(text="Игра открыта в другом окне.")
+            if action in ("sync", "resume"):
+                advance_invaders(game, now)
+                game.update(axis=0, fire=False, input_until=game["tick"])
+            elif action == "move":
+                intent = read_intent(data)
+                if data["seq"] > game["seq"]:
+                    raise ValueError("stale sequence")
+                if data["seq"] == game["seq"]:
+                    advance_invaders(game, now, intent=intent)
+                    game["seq"] += 1
+            else:
+                raise ValueError("invalid action")
+        public = public_invaders(game, time.time()) | {"token": token}
+        remaining = int((game["started"] + 120 - time.time()) * 1000)
+        if game["status"] == "playing" and remaining > 0:
+            await store_game(
+                redis,
+                current,
+                f"freefrog:session:{token}",
+                token,
+                game,
+                min(60_000, remaining),
+            )
+        else:
+            async with redis.pipeline(transaction=True) as pipe:
+                pipe.set(terminal, json.dumps(public), ex=15)
+                await pipe.delete(f"freefrog:session:{token}", current).execute()
+        return public
+
+    if settings.free_game_selection_enabled:
+        register_frog_socket(app, settings, redis, socket_command, free_game=True)
 
     async def cleanup(_app: web.Application) -> None:
         await redis.aclose()

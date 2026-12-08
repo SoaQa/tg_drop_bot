@@ -19,12 +19,19 @@ CAPTCHA_POLICY_EN = (
 
 def render_game_page(
     template: str, *, captcha: bool, live_transport: bool = False, mode_selection: bool = False,
+    game_selection: bool = False,
+    free_game_selection: bool = False,
 ) -> str:
     metadata = f'<meta name="game-client-version" content="{__version__}">'
+    if not captcha and free_game_selection:
+        metadata += '<meta name="free-game-selection" content="enabled">'
+        template = template.replace('<title>Лягушка на дороге</title>', '<title>Мини-игры</title>')
     if captcha and live_transport:
         metadata += '<meta name="frog-live-transport" content="websocket">'
     if captcha and mode_selection:
         metadata += '<meta name="frog-mode-selection" content="enabled">'
+    if captcha and game_selection:
+        metadata += '<meta name="captcha-game-selection" content="enabled">'
     notice = ""
     if captcha:
         metadata += (

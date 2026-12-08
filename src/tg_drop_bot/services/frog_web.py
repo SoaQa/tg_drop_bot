@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import secrets
 import time
@@ -49,6 +50,12 @@ from tg_drop_bot.services.hard_game import (
     hard_attempts_left,
     record_hard_completion,
 )
+from tg_drop_bot.services.invaders import (
+    advance_invaders,
+    new_invaders,
+    public_invaders,
+    read_intent,
+)
 from tg_drop_bot.services.participation_queue import accepts_new_requests, lock_giveaway_intake
 
 
@@ -56,11 +63,15 @@ def game_keyboard(
     settings: Settings, giveaway_id: int, *, ranking: bool = False,
 ) -> InlineKeyboardMarkup:
     url = f"{settings.webhook_url}{settings.frog_game_path}/?giveaway={giveaway_id}"
+    label = "Играть и участвовать"
+    if ranking:
+        label = ("Выбрать сложную игру" if settings.captcha_game_selection_enabled
+                 else "Играть на сложном для /top")
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Играть на сложном для /top" if ranking else "Играть и участвовать",
+                    text=label,
                     web_app=WebAppInfo(url=f"{url}&ranking=1" if ranking else url),
                 ),
             ]
@@ -78,10 +89,12 @@ def register_game_routes(
     assets = Path(__file__).parent.parent / "static" / "frog"
     prefix = settings.frog_game_path
     choose_mode = settings.frog_mode_selection_enabled
+    choose_game = settings.captcha_game_selection_enabled
     html = render_game_page(
         (assets / "index.html").read_text(encoding="utf-8"), captcha=True,
         live_transport=settings.frog_live_transport_enabled,
         mode_selection=choose_mode,
+        game_selection=choose_game,
     ).replace(
         "/test/game/assets/",
         f"{prefix}/assets/",
@@ -127,6 +140,16 @@ def register_game_routes(
             raise web.HTTPConflict(text="Приём заявок закрыт.")
         return giveaway, flow
 
+    async def game_options(session: AsyncSession, gid: int, uid: int) -> dict:
+        already_registered = await registered(session, gid, uid)
+        coin = hmac.digest(
+            settings.app_secret_key.encode(), f"captcha:{gid}:{uid}".encode(), "sha256",
+        )
+        return {
+            "game": "invaders" if coin[0] % 2 else "frog",
+            "registered": already_registered,
+        }
+
     async def persist(game: dict, token: str) -> None:
         ttl = max(1000, min(360_000, int((game["started"] + 360 - time.time()) * 1000)))
         await store_game(
@@ -134,7 +157,13 @@ def register_game_routes(
         )
 
     def snapshot(game: dict, token: str) -> dict:
-        public = public_game(game, time.time())
+        now = time.time()
+        if game.get("game") == "invaders":
+            public = public_invaders(game, now)
+        else:
+            public = public_game(game, now)
+            if choose_game:
+                public["game"] = "frog"
         if choose_mode:
             public["hardAttemptsLeft"] = game.get("hard_attempts_left", HARD_ATTEMPT_LIMIT)
             if game.get("ranking_only"):
@@ -166,6 +195,7 @@ def register_game_routes(
             "move_count": len(game["moves"]),
             "lanes": game["lanes"],
             "difficulty": game.get("difficulty", "easy"),
+            "game": game.get("game", "frog"),
             "checkpoint_reached": game.get("checkpoint_reached", False),
             "game_result": result,
         }
@@ -180,10 +210,11 @@ def register_game_routes(
                     finished = datetime.fromtimestamp(game["checked"], UTC)
                     await context(session, gid, uid, locked=True, received=finished,
                                   ranking_only=True)
-                    await record_hard_completion(
-                        session, gid, uid, game["hard_key"],
-                        round((game["checked"] - game["started"]) * 1000), finished,
-                    )
+                    if game.get("hard_key"):
+                        await record_hard_completion(
+                            session, gid, uid, game["hard_key"],
+                            round((game["checked"] - game["started"]) * 1000), finished,
+                        )
                 await session.execute(update(AuditLog).where(
                     AuditLog.id == game["audit_id"], AuditLog.actor_user_id == uid,
                 ).values(action="frog.run.finished", payload=payload(game)))
@@ -374,6 +405,9 @@ def register_game_routes(
 
     def live_clock(game: dict) -> None:
         now = time.time()
+        if game.get("game") == "invaders":
+            advance_invaders(game, now)
+            return
         if now >= game["flow_expires_at"] and game["status"] == "playing":
             game["status"] = "expired"
         else:
@@ -387,6 +421,23 @@ def register_game_routes(
         uid = user["id"]
         live = connection is not None
         persisted_start = False
+        if action == "options":
+            if not choose_game:
+                raise web.HTTPNotFound()
+            require_current_game_client(data)
+            gid = int(data["giveaway"])
+            async with sessions() as session:
+                if await get_giveaway(session, gid) is None:
+                    raise web.HTTPNotFound(text="Розыгрыш недоступен.")
+                options = await game_options(session, gid, uid)
+            token = await redis.get(f"frog:current:{uid}")
+            raw = await redis.get(f"frog:session:{token}") if token else None
+            previous = json.loads(raw) if raw else None
+            if previous and previous["giveaway_id"] == gid and previous["status"] in (
+                "playing", "won",
+            ):
+                options["game"] = previous.get("game", "frog")
+            return options
         if action in ("start", "resume"):
             if action == "resume" and not live:
                 raise web.HTTPNotFound()
@@ -394,10 +445,19 @@ def register_game_routes(
             gid = int(data["giveaway"])
             reopening = gid == settings.frog_reopen_hard_giveaway_id
             requested = None
+            requested_game = "frog"
             if choose_mode and action == "start":
                 requested = data.get("difficulty", "easy")
                 if requested not in ("easy", "hard"):
                     raise ValueError("invalid game mode")
+                if choose_game:
+                    async with sessions() as session:
+                        options = await game_options(session, gid, uid)
+                    requested_game = data.get("game", options["game"])
+                    if requested_game not in ("frog", "invaders"):
+                        raise ValueError("invalid game type")
+                    if requested == "hard" and not options["registered"]:
+                        raise web.HTTPConflict(text="Сначала пройдите лёгкую капчу.")
             token = await redis.get(f"frog:current:{uid}")
             raw = await redis.get(f"frog:session:{token}") if token else None
             previous = json.loads(raw) if raw else None
@@ -474,14 +534,20 @@ def register_game_routes(
             new_ranking_attempt = False
             if (
                 previous is not None and won_here and requested == "hard"
-                and (previous["difficulty"] == "easy" or reopening)
+                and (
+                    previous["difficulty"] == "easy" or reopening or requested_game == "invaders"
+                    or previous.get("game", "frog") != requested_game
+                )
             ):
                 async with sessions() as session:
                     new_ranking_attempt = await registered(session, gid, uid)
             switching = (
                 requested is not None and previous and previous["giveaway_id"] == gid
                 and previous["status"] == "playing"
-                and (previous["difficulty"] != requested or "hard_attempts_left" not in previous)
+                and (
+                    previous["difficulty"] != requested or "hard_attempts_left" not in previous
+                    or previous.get("game", "frog") != requested_game
+                )
             )
             if previous is not None and won_here and not new_ranking_attempt:
                 game = previous
@@ -497,6 +563,8 @@ def register_game_routes(
                 ):
                     if previous["status"] == "playing":
                         live_clock(previous)
+                        if previous.get("game") == "invaders":
+                            previous.update(axis=0, fire=False, input_until=previous["tick"])
                     if previous["status"] == "playing":
                         async with sessions() as session:
                             ranking_only = bool(previous.get("ranking_only"))
@@ -531,7 +599,8 @@ def register_game_routes(
                     hard_left = hard_attempts_left(attempt, reopening=reopening)
                     assisted = False
                     from_checkpoint = False
-                    if requested == "easy":
+                    if requested == "easy" and requested_game == "frog":
+                        game_type = func.coalesce(AuditLog.payload["game"].as_string(), "frog")
                         easy_losses, checkpoint = (await session.execute(select(
                             func.count(),
                             func.bool_or(AuditLog.payload["checkpoint_reached"].as_boolean()),
@@ -539,6 +608,7 @@ def register_game_routes(
                                 AuditLog.giveaway_id == gid, AuditLog.actor_user_id == uid,
                                 AuditLog.action == "frog.run.finished",
                                 AuditLog.payload["difficulty"].as_string() == "easy",
+                                game_type == "frog",
                                 AuditLog.payload["status"].as_string() == "lost",
                         ))).one()
                         assisted = easy_losses >= 2
@@ -565,11 +635,18 @@ def register_game_routes(
                     await prepare_result(previous)
                 # CPU generation is outside transactions and giveaway-wide locks.
                 await quota(redis, f"frog:start:{uid}:{int(time.time()) // 60}", 10, 120)
-                if requested == "hard" and not hard_left:
+                if requested == "hard" and requested_game == "frog" and not hard_left:
                     raise web.HTTPConflict(
                         text="Сложные попытки закончились. Можно выбрать лёгкий режим.",
                     )
-                if requested is not None:
+                if requested_game == "invaders":
+                    if not live:
+                        raise web.HTTPServiceUnavailable(
+                            text="Для игры нужно соединение WebSocket.",
+                        )
+                    assert requested is not None
+                    game = new_invaders(user, gid, time.time(), requested)
+                elif requested is not None:
                     game = await generator.generate(
                         user, gid, requested, relaxed=True, assisted=assisted,
                         from_checkpoint=from_checkpoint,
@@ -603,7 +680,7 @@ def register_game_routes(
                     started=issued,
                     checked=issued,
                     last_move=issued - 1,
-                    hard_key=hard_key if hard else None,
+                    hard_key=hard_key if hard and requested_game == "frog" else None,
                     challenge_id=challenge_id,
                     nonce=secrets.token_urlsafe(24),
                 )
@@ -616,7 +693,7 @@ def register_game_routes(
                     game.update(hard_attempts_left=hard_left, ranking_only=ranking_only)
                 token = secrets.token_urlsafe(32)
                 async with sessions.begin() as session:
-                    if choose_mode and hard:
+                    if choose_mode and hard and requested_game == "frog":
                         result = await claim_hard_game_slot(
                             session, gid, uid, hard_key, reopening=reopening,
                         )
@@ -636,12 +713,13 @@ def register_game_routes(
                             "started": issued,
                             "status": "started",
                             "difficulty": game["difficulty"],
+                            "game": requested_game,
                         },
                     )
                     session.add(record)
                     await session.flush()
                     game["audit_id"] = record.id
-                    if choose_mode and hard:
+                    if choose_mode and hard and requested_game == "frog":
                         # A Redis failure rolls back both the audit and the charged attempt.
                         await persist(game, token)
                         persisted_start = True
@@ -664,6 +742,9 @@ def register_game_routes(
             elif game["status"] == "playing":
                 if action == "sync":
                     live_clock(game)
+                elif data["seq"] == game["seq"] and game.get("game") == "invaders":
+                    advance_invaders(game, time.time(), intent=read_intent(data))
+                    game["seq"] += 1
                 elif data["seq"] == game["seq"]:
                     game = await execute_command(
                         game, {"seq": data["seq"], "direction": "up", "nonce": game["nonce"]},

@@ -111,6 +111,7 @@ class MemoryRedis:
         (True, "mode_socket"),
         (True, "mode_http"),
         (True, "mode_reopen"),
+        (True, "mode_games"),
     ],
 )
 async def test_api_rejects_fake_success_wrong_owner_replays_and_records_real_finish(
@@ -151,8 +152,11 @@ async def test_api_rejects_fake_success_wrong_owner_replays_and_records_real_fin
     settings = Settings(
         BOT_TOKEN=TOKEN,
         FROG_GAME_ENABLED=True,
-        FROG_LIVE_TRANSPORT_ENABLED=failure in ("live", "mode_socket", "mode_reopen"),
-        FROG_MODE_SELECTION_ENABLED=failure in ("mode_socket", "mode_http", "mode_reopen"),
+        FROG_LIVE_TRANSPORT_ENABLED=failure in ("live", "mode_socket", "mode_reopen", "mode_games"),
+        FROG_MODE_SELECTION_ENABLED=failure in (
+            "mode_socket", "mode_http", "mode_reopen", "mode_games",
+        ),
+        CAPTCHA_GAME_SELECTION_ENABLED=failure == "mode_games",
         FROG_REOPEN_HARD_GIVEAWAY_ID=1 if failure == "mode_reopen" else 0,
         PARTICIPATION_QUEUE_ENABLED=queued,
         WEBHOOK_URL="https://example.test",
@@ -266,6 +270,12 @@ async def test_api_rejects_fake_success_wrong_owner_replays_and_records_real_fin
                 ).status == 409
             if settings.frog_mode_selection_enabled:
                 assert 'name="frog-mode-selection" content="enabled"' in html
+                if failure == "mode_games":
+                    assert 'name="captcha-game-selection" content="enabled"' in html
+                    await check_game_selection(
+                        client, sessions, settings, bot, memory, clock, gid, init,
+                    )
+                    return
                 if failure == "mode_reopen":
                     await check_reopened_game(
                         client, sessions, settings, bot, memory, clock, gid, init, monkeypatch,
@@ -963,3 +973,69 @@ async def check_reopened_game(
         assert score is not None and score.attempts_used == 3
         assert score.completed_at == finished_at and score.duration_ms == 19000
         assert await db.scalar(select(func.count()).select_from(Participant)) == 1
+
+
+async def check_game_selection(client, sessions, settings, bot, memory, clock, gid, init) -> None:
+    import json
+
+    from tg_drop_bot.services.participation_worker import process_participation_job
+
+    async def options():
+        async with client.post("/game/api/options", json={
+            "giveaway": gid, "initData": init, "clientVersion": __version__,
+        }) as response:
+            assert response.status == 200
+            return await response.json()
+
+    offer = await options()
+    assert offer == await options() and not offer["registered"]
+    assigned = offer["game"]
+    other = "frog" if assigned == "invaders" else "invaders"
+
+    async with client.ws_connect("/game/live", headers={"Origin": settings.webhook_url}) as ws:
+        await ws.send_json({"action": "hello", "clientVersion": __version__, "initData": init})
+        assert (await ws.receive_json(timeout=4))["type"] == "ready"
+
+        async def request(action, **data):
+            await ws.send_json({"action": action, **data})
+            return await ws.receive_json(timeout=5)
+
+        async def start(kind, difficulty="easy"):
+            return await request("start", giveaway=gid, game=kind, difficulty=difficulty)
+
+        async def invaders_finish(state):
+            key = "frog:session:" + memory.data["frog:current:123"]
+            game = json.loads(memory.data[key])
+            assert state["game"] == "invaders"
+            game.update(aliens=[[0, 160, 96]], shots=[[160, 102, -1]], initial=1)
+            memory.data[key] = json.dumps(game)
+            clock[0] += 0.4
+            return (await request("move", seq=state["seq"], axis=0, fire=False))["state"]
+
+        assert (await start(assigned, "hard"))["status"] == 409
+        alternate = (await start(other))["state"]
+        assert alternate["game"] == other and alternate["status"] == "playing"
+        first = (await request("start", giveaway=gid, difficulty="easy"))["state"]
+        assert first["game"] == assigned
+        invaders = first if assigned == "invaders" else (await start("invaders"))["state"]
+        result = await invaders_finish(invaders)
+        assert result["status"] == "won" and result["registration"] == "pending"
+        async with sessions() as s:
+            job = await s.scalar(select(ParticipationJob.id).where(
+                ParticipationJob.kind == "game_win",
+            ))
+            assert job is not None
+        await process_participation_job(sessions, bot, settings, job)
+        assert "Космический бой пройден" in bot.send_message.call_args.args[1]
+        assert (await request("sync"))["state"]["registration"] == "registered"
+        assert (await options())["registered"]
+        hard = (await start("invaders", "hard"))["state"]
+        assert hard["lives"] == 3 and hard["registration"] == "registered"
+        assert (await invaders_finish(hard))["status"] == "won"
+    async with sessions() as s:
+        assert await s.scalar(select(func.count()).select_from(Participant)) == 1
+        assert await s.scalar(select(func.count()).select_from(HardGameAttempt)) == 0
+        abandoned = await s.scalar(select(func.count()).select_from(AuditLog).where(
+            AuditLog.payload["status"].as_string() == "abandoned",
+        ))
+        assert abandoned is not None and abandoned >= 1

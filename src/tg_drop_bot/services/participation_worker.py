@@ -98,7 +98,9 @@ async def issue_captcha(
         if settings.frog_mode_selection_enabled and accepts_new_requests(giveaway, utc_now()):
             attempt = await session.get(HardGameAttempt, (giveaway.id, flow.user_id))
             reopening = giveaway.id == settings.frog_reopen_hard_giveaway_id
-            if hard_attempts_left(attempt, reopening=reopening):
+            if settings.captcha_game_selection_enabled or hard_attempts_left(
+                attempt, reopening=reopening,
+            ):
                 from tg_drop_bot.services.frog_web import game_keyboard
 
                 with contextlib.suppress(TelegramForbiddenError, TelegramBadRequest):
@@ -112,11 +114,17 @@ async def issue_captcha(
     if settings.frog_game_enabled:
         from tg_drop_bot.services.frog_web import game_keyboard
 
+        instructions = (
+            "Чтобы подтвердить участие, пройдите лёгкую игру. "
+            "Сложный режим доступен после регистрации."
+            if settings.captcha_game_selection_enabled else
+            "Чтобы подтвердить участие, доведите лягушку до финиша. "
+            "Нажимайте на экран, чтобы прыгать вперёд."
+        )
         try:
             await bot.send_message(
                 flow.user_id,
-                "Чтобы подтвердить участие, доведите лягушку до финиша. "
-                "Нажимайте на экран, чтобы прыгать вперёд.",
+                instructions,
                 reply_markup=game_keyboard(settings, giveaway.id),
             )
         except (TelegramForbiddenError, TelegramBadRequest):
