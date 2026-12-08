@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
@@ -284,6 +285,44 @@ def register_local_replay(
         except (RedisError, TimeoutError):
             raise web.HTTPServiceUnavailable(text="Сервис занят. Повторяем запрос.") from None
 
+    async def start_reply(record: dict, now: float) -> dict:
+        claims = record["claims"]
+        if (
+            claims["v"] != __version__ or now >= record["expires"]
+            or record["seq"] != 0 or record["until"] != 0 or record["actions"]
+            or any(record.get(k) for k in (
+                "done", "checking_result", "pending_result", "finalizing_result",
+            ))
+            or await redis.get(record["current"]) != claims["sid"]
+        ):
+            raise web.HTTPConflict(text="Партия уже начата или заменена. Начните заново.")
+        source = record["source"]
+        if (not free and source.get("local_token")
+                and await redis.get(f"frog:current:{source['user']['id']}")
+                != source["local_token"]):
+            raise web.HTTPConflict(text="Партия заменена в другом окне.")
+        if claims["work"] and "proof_challenge" not in record:
+            record["proof_challenge"] = await app[WORK_PROOF].issue(
+                record["owner"], claims["gid"], claims["sid"], record["expires"],
+            )
+        now = time.time()
+        if now >= record["expires"]:
+            raise web.HTTPConflict(text="Время партии истекло. Начните заново.")
+        # A lost start response must not consume gameplay time or a second hard
+        # attempt. Only an unplayed sequence can rebase; absolute expiry stays fixed.
+        record["issued"] = now
+        record["source"].update(started=now, checked=now)
+        await redis.set("localrun:session:" + claims["sid"], json.dumps(record),
+                        ex=max(1, min(60, math.ceil(record["expires"] - now))))
+        response = {
+            "ticket": sign_ticket(claims, settings), "config": record["config"],
+            "grants": record["grants"], "seq": 0, "until": 0,
+            "seconds": record["expires"] - now, "wire": record["wire"],
+        }
+        if "proof_challenge" in record:
+            response["proof"] = record["proof_challenge"]
+        return response
+
     async def locked(action: str, data: dict, user: dict, owner: str) -> dict:
         now = time.time()
         if action == "start":
@@ -296,19 +335,35 @@ def register_local_replay(
                 or (gid != 0 if free else not 0 < gid < 2**31)
             ):
                 raise ValueError("invalid start")
+            request_id = data.get("requestId")
+            if request_id is not None and (
+                not isinstance(request_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", request_id)
+            ):
+                raise ValueError("invalid start request identifier")
+            intent = f"localrun:request:{owner}:{request_id}" if request_id else None
+            previous_sid = await redis.get(intent) if intent else None
+            if previous_sid:
+                raw = await redis.get("localrun:session:" + previous_sid)
+                if not raw:
+                    raise web.HTTPConflict(text="Партия истекла. Начните заново.")
+                record = json.loads(raw)
+                claims = record["claims"]
+                if (
+                    record["owner"] != owner or claims["sid"] != previous_sid
+                    or claims["gid"] != gid or claims["free"] != free
+                    or claims["game"] != kind or claims["difficulty"] != difficulty
+                ):
+                    raise web.HTTPConflict(text="Этот запуск уже использован для другой партии.")
+                return await start_reply(record, now)
             await admission.acquire(owner, "free" if free else "raffle")
             game = await start(data, user)
             now = time.time()
-            expiry = min(now + 120, game.get("flow_expires_at", now + 120))
+            expiry = min(now + 120, game.get("flow_expires_at", now + 120),
+                         game.get("local_expires_at", now + 120))
             if expiry <= now:
                 raise ValueError("expired flow")
             sid = secrets.token_urlsafe(24)
-            challenge = None
-            if settings.local_game_proof_enabled and not free:
-                challenge = await app[WORK_PROOF].issue(owner, gid, sid, expiry)
-                # Generation must not eat the player's local simulation time.
-                now = time.time()
-                game.update(started=now, checked=now)
             claims = {
                 "sub": owner,
                 "sid": sid,
@@ -320,13 +375,10 @@ def register_local_replay(
                 "v": __version__,
                 "free": free,
                 "purpose": "play",
-                "work": challenge is not None,
+                "work": settings.local_game_proof_enabled and not free,
             }
-            ticket = sign_ticket(claims, settings)
             current = f"localrun:current:{owner}:{gid}"
             old = await redis.get(current)
-            if old:
-                await redis.delete("localrun:session:" + old)
             record = {
                 "owner": owner,
                 "claims": claims,
@@ -341,23 +393,19 @@ def register_local_replay(
                 "current": current,
                 "wire": new_wire(),
             }
-            if challenge is not None:
-                record["proof_challenge"] = challenge
             grant(record, 0)
-            await redis.set("localrun:session:" + sid, json.dumps(record), ex=60)
-            await redis.set(current, sid, ex=120)
-            response = {
-                "ticket": ticket,
-                "config": record["config"],
-                "grants": record["grants"],
-                "seq": 0,
-                "until": 0,
-                "seconds": max(0, expiry - now),
-                "wire": record["wire"],
-            }
-            if challenge is not None:
-                response["proof"] = challenge
-            return response
+            # Save the intent before optional CPU work. A transient failure there
+            # resumes the same source game, nonce and challenge on the next retry.
+            ttl = max(1, math.ceil(expiry - now))
+            async with redis.pipeline(transaction=True) as pipe:
+                pipe.set("localrun:session:" + sid, json.dumps(record), ex=min(60, ttl))
+                pipe.set(current, sid, ex=ttl)
+                if intent:
+                    pipe.set(intent, sid, ex=ttl)
+                if old:
+                    pipe.delete("localrun:session:" + old)
+                await pipe.execute()
+            return await start_reply(record, now)
         if action not in ("checkpoint", "finish", "prove"):
             raise web.HTTPNotFound()
         claims = read_ticket(data["ticket"], owner, settings, now)

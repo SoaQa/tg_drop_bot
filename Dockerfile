@@ -19,6 +19,7 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 COPY . .
 COPY --from=frontend /src/tg_drop_bot/static/frog/assets/app.js /app/src/tg_drop_bot/static/frog/assets/app.js
+COPY --from=frontend /src/tg_drop_bot/static/frog/assets/proof-worker.js /app/src/tg_drop_bot/static/frog/assets/proof-worker.js
 RUN uv sync --frozen --no-dev
 
 FROM node:22-bookworm-slim AS node_runtime

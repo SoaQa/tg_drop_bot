@@ -23,7 +23,8 @@ export function LocalGames(){
 
  function refresh(){
   const g=run.current?.game;if(!g)return;
-  const next={status:g.status,lives:g.lives,seconds:Math.max(0,Math.ceil((g.kind==='invaders'?80:120)-g.tick/RATE)),rows:g.rows};
+  const left=Math.min((g.kind==='invaders'?80:120)-g.tick/RATE,(run.current.deadline-performance.now())/1000);
+  const next={status:g.status,lives:g.lives,seconds:Math.max(0,Math.ceil(left)),rows:g.rows};
   const key=JSON.stringify(next);if(key!==viewKey.current){viewKey.current=key;setView(next);}
  }
  async function post(action,data,signal){
@@ -78,7 +79,9 @@ export function LocalGames(){
  async function start(){
   reset();const id=generation.current,abort=new AbortController();pendingStart.current=abort;setBusy(true);
   try{
-   const reply=await post('start',{game:kind,difficulty,giveaway},abort.signal);
+   const bytes=crypto.getRandomValues(new Uint8Array(24));
+   const requestId=Array.from(bytes,value=>value.toString(16).padStart(2,'0')).join('');
+   const reply=await post('start',{game:kind,difficulty,giveaway,requestId},abort.signal);
    if(!mounted.current||generation.current!==id)return;
    const game=newLocalGame(reply.config);
    const r={game,grants:reply.grants,ticket:reply.ticket,wire:validateWire(reply.wire),seq:0,events:[],inputs:new Map(),

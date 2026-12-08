@@ -10,7 +10,8 @@ import altcha
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from sqlalchemy import func, select, text
+from redis.exceptions import ConnectionError as RedisConnectionError
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_free_game import TransientRedis
 from test_frog import TOKEN, signed
@@ -18,8 +19,10 @@ from test_frog import TOKEN, signed
 from tg_drop_bot import __version__
 from tg_drop_bot.config import Settings
 from tg_drop_bot.db.models import (
+    AuditLog,
     Base,
     Giveaway,
+    HardGameAttempt,
     KnownChannel,
     Participant,
     ParticipationFlow,
@@ -213,6 +216,138 @@ async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind, wo
             async with sessions() as s:
                 assert await s.scalar(select(func.count()).select_from(Participant)) == 1
                 assert await s.scalar(select(func.count()).select_from(ParticipationJob)) == 1
+    finally:
+        await scoped.dispose()
+        async with engine.begin() as c:
+            await c.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        await engine.dispose()
+
+
+@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="PostgreSQL required")
+@pytest.mark.parametrize("failure", ["lost-response", "reply-cache", "missing-audit"])
+async def test_local_start_retry_recovers_source_without_another_hard_attempt(monkeypatch, failure):
+    """Ordinary lost acknowledgements and cache failures preserve a committed start."""
+    engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
+    schema = "local_start_" + uuid4().hex
+    async with engine.begin() as c:
+        await c.execute(text(f'CREATE SCHEMA "{schema}"'))
+        await c.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+        await c.run_sync(Base.metadata.create_all)
+    scoped = create_async_engine(
+        os.environ["TEST_DATABASE_URL"], connect_args={"server_settings": {"search_path": schema}}
+    )
+    sessions = async_sessionmaker(scoped, expire_on_commit=False)
+
+    class StartCache(TransientRedis):
+        fail_replay_save = failure != "lost-response"
+
+        async def set(self, k, v, **kw):
+            if self.fail_replay_save and k.startswith("localrun:session:"):
+                # Source frog:* and the PG audit/hard slot have already committed.
+                self.fail_replay_save = False
+                raise RedisConnectionError("synthetic transient replay-cache write failure")
+            return await super().set(k, v, **kw)
+
+    store = StartCache()
+    monkeypatch.setattr(frog_web.Redis, "from_url", lambda *a, **kw: store)
+    admission = AsyncMock()
+    monkeypatch.setattr(local_replay.GameAdmission, "acquire", admission)
+    clock = [time.time()]
+    monkeypatch.setattr(frog_web.time, "time", lambda: clock[0])
+    settings = Settings(
+        BOT_TOKEN=TOKEN, APP_SECRET_KEY="local-start-pg-functional-key",
+        WEBHOOK_URL="https://example.test", FROG_GAME_ENABLED=True,
+        FROG_LIVE_TRANSPORT_ENABLED=True, FROG_MODE_SELECTION_ENABLED=True,
+        CAPTCHA_GAME_SELECTION_ENABLED=True, PARTICIPATION_QUEUE_ENABLED=True,
+        FROG_GAME_PATH="/test/game", FREE_GAME_PATH="/test/play",
+        LOCAL_GAME_EXPERIMENT_ENABLED=True, LOCAL_GAME_PROOF_ENABLED=True,
+    )
+    app = web.Application()
+    frog_web.register_game_routes(app, settings, sessions, AsyncMock())
+
+    async def fixed_frog(user, gid, difficulty, **kwargs):
+        return {
+            "user": user, "giveaway_id": gid, "started": clock[0], "checked": clock[0],
+            "last_move": clock[0] - 1, "x": 3, "y": 0, "seq": 0, "status": "playing",
+            "moves": [], "lanes": [], "rows": 2, "difficulty": difficulty,
+        }
+
+    generate = AsyncMock(side_effect=fixed_frog)
+    monkeypatch.setattr(frog_web.game_generator(app), "generate", generate)
+    try:
+        async with sessions.begin() as s:
+            channel = KnownChannel(telegram_chat_id=-1234, title="Тест повторного старта")
+            s.add(channel)
+            await s.flush()
+            giveaway = Giveaway(
+                channel_id=channel.id, creator_user_id=123, status="published",
+                published_at=utc_now(), deadline_at=utc_now() + timedelta(hours=1),
+            )
+            s.add(giveaway)
+            await s.flush()
+            gid = giveaway.id
+            # Hard games are available after ordinary raffle registration.
+            s.add(Participant(giveaway_id=gid, user_id=123, first_name="Тест",
+                              joined_at=utc_now(), captcha_passed_at=utc_now()))
+        async with TestClient(TestServer(app)) as client:
+            async def start():
+                return await client.post("/test/game/replay/start", json={
+                    "initData": signed(123, int(clock[0])), "clientVersion": __version__,
+                    "giveaway": gid, "game": "frog", "difficulty": "hard",
+                    "requestId": "pg-normal-start-intent-001",
+                })
+
+            first = await start()
+            assert first.status == (200 if failure == "lost-response" else 503)
+            initial = await first.json() if first.status == 200 else None
+            token = await store.get("frog:current:123")
+            assert token is not None
+            source_key = "frog:session:" + token
+            source = json.loads(await store.get(source_key))
+            assert source["local_request_id"] == "pg-normal-start-intent-001"
+            assert source["local_request_spec"] == [gid, "frog", "hard"]
+            assert source["validate_start_audit"] and source["ranking_only"]
+            assert source["local_expires_at"] == pytest.approx(clock[0] + 120)
+            async with sessions() as s:
+                assert await s.scalar(select(func.count()).select_from(AuditLog)) == 1
+                attempt = await s.get(HardGameAttempt, (gid, 123))
+                assert attempt is not None and attempt.attempts_used == 1
+                assert attempt.attempt_key == source["hard_key"]
+            if failure != "lost-response":
+                assert not any(key.startswith("gameproof:") for key in store.data)
+            if failure == "missing-audit":
+                # Simulate a source surviving an audit transaction that is not
+                # visible/committed. A retry must wait instead of charging again.
+                async with sessions.begin() as s:
+                    await s.execute(delete(AuditLog).where(AuditLog.id == source["audit_id"]))
+
+            clock[0] += 10
+            retried = await start()
+            assert retried.status == (503 if failure == "missing-audit" else 200)
+            assert await store.get("frog:current:123") == token
+            current_source = json.loads(await store.get(source_key))
+            for key in ("audit_id", "hard_key", "local_request_id", "local_request_spec",
+                        "local_expires_at", "status"):
+                assert current_source[key] == source[key]
+            assert generate.await_count == 1
+            async with sessions() as s:
+                assert await s.scalar(select(func.count()).select_from(AuditLog)) == (
+                    0 if failure == "missing-audit" else 1
+                )
+                attempt = await s.get(HardGameAttempt, (gid, 123))
+                assert attempt is not None and attempt.attempts_used == 1
+                assert attempt.attempt_key == source["hard_key"]
+                assert await s.scalar(select(func.count()).select_from(Participant)) == 1
+                assert await s.scalar(select(func.count()).select_from(ParticipationJob)) == 0
+            if failure != "missing-audit":
+                resumed = await retried.json()
+                assert resumed["seconds"] == pytest.approx(110, abs=0.1)
+                if initial is not None:
+                    for key in ("ticket", "grants", "wire", "proof"):
+                        assert resumed[key] == initial[key]
+                    assert admission.await_count == 1
+                else:
+                    assert admission.await_count == 2
     finally:
         await scoped.dispose()
         async with engine.begin() as c:

@@ -64,3 +64,9 @@ jobs:
           context: .
           push: false
           tags: tg-drop-bot:ci
+      - name: Check packaged game assets
+        run: >-
+          docker run --rm --entrypoint python tg-drop-bot:ci -c
+          "from pathlib import Path;
+          p=Path('/app/src/tg_drop_bot/static/frog/assets');
+          assert all((p/f).stat().st_size>1000 for f in ('app.js','proof-worker.js'))"

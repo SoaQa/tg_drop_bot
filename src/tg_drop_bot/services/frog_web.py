@@ -692,6 +692,15 @@ def register_game_routes(
                 if live or choose_mode:
                     assert flow_expires_at is not None
                     game.update(flow_expires_at=flow_expires_at)
+                if local_bridge and data.get("requestId"):
+                    # Persist the intent with the source game, including inside
+                    # the hard-slot transaction. Recover if the replay response
+                    # cache was never written after this callback succeeded.
+                    game.update(
+                        local_request_id=data["requestId"],
+                        local_request_spec=[data["giveaway"], data["game"], data["difficulty"]],
+                        local_expires_at=min(issued + 120, flow_expires_at or issued + 120),
+                    )
                 if live:
                     game.update(live=True, connection=connection)
                 if choose_mode:
@@ -820,6 +829,31 @@ def register_game_routes(
             token = await redis.get(f"frog:current:{user['id']}")
             raw = await redis.get(f"frog:session:{token}") if token else None
             previous = json.loads(raw) if raw else None
+            if (previous and data.get("requestId")
+                    and data["requestId"] == previous.get("local_request_id")):
+                if (
+                    previous.get("local_request_spec") != [
+                        data["giveaway"], data["game"], data["difficulty"],
+                    ]
+                    or previous.get("user", {}).get("id") != user["id"]
+                    or previous["status"] != "playing"
+                    or time.time() >= previous["local_expires_at"]
+                ):
+                    raise web.HTTPConflict(text="Партия уже начата или заменена. Начните заново.")
+                issued_audit = True
+                if previous.get("validate_start_audit"):
+                    async with sessions() as session:
+                        issued_audit = await session.scalar(select(AuditLog.id).where(
+                            AuditLog.id == previous["audit_id"],
+                            AuditLog.actor_user_id == user["id"],
+                            AuditLog.giveaway_id == previous["giveaway_id"],
+                            AuditLog.action == "frog.run.started",
+                        )) is not None
+                if issued_audit:
+                    return previous | {"local_token": token}
+                # The source was persisted inside a hard-slot transaction, but
+                # its commit is not visible yet. Do not spend another attempt.
+                raise web.HTTPServiceUnavailable(text="Запуск ещё сохраняется. Повторяем запрос.")
             if previous and previous["status"] == "playing":
                 previous.update(status="abandoned", checked=time.time())
                 await prepare_result(previous)
@@ -834,6 +868,13 @@ def register_game_routes(
             game = json.loads(raw)
             if game["status"] != "playing" or game["giveaway_id"] != data["giveaway"]:
                 raise web.HTTPConflict(text="Партия уже завершена. Выберите другую игру или режим.")
+            if data.get("requestId") and (
+                game.get("local_request_id") != data["requestId"]
+                or game.get("local_request_spec") != [
+                    data["giveaway"], data["game"], data["difficulty"],
+                ]
+            ):
+                raise web.HTTPConflict(text="Партия заменена в другом окне.")
             game["local_token"] = token
             return game
 

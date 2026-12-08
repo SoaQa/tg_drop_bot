@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Проверка плавности капчи</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101b22;color:#e9f1f5;font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}main{max-width:680px;margin:auto;padding:20px 16px calc(24px + env(safe-area-inset-bottom))}h1{font-size:26px;line-height:1.2;margin:0 0 14px}p{margin:10px 0}.muted{color:#a7bac5;font-size:14px}.card{padding:16px;background:#1a2c36;border:1px solid #36515e;border-radius:16px;margin:16px 0}canvas{display:block;width:100%;height:130px;border-radius:12px;background:#0d2028}.buttons{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}button{font:inherit;font-weight:650;min-height:52px;padding:12px 18px;border:0;border-radius:12px;background:#d6ec9d;color:#172222;cursor:pointer;touch-action:manipulation}button:disabled{opacity:.5;cursor:default}#stop{background:#cedde5}#tap{width:100%;min-height:78px;background:#78d5bf;font-size:20px;user-select:none;-webkit-user-select:none}#tap:active{background:#a3f0de}#status{min-height:48px;font-weight:600}#time{font-variant-numeric:tabular-nums}textarea{width:100%;min-height:220px;resize:vertical;padding:12px;border:1px solid #54717e;border-radius:10px;background:#10232d;color:inherit;font:14px/1.5 ui-monospace,monospace}button:focus-visible,textarea:focus-visible{outline:3px solid #fff;outline-offset:3px}.counter{float:right;color:#c5d6e0}.small{font-size:14px}
+</style>
+<main>
+ <h1>Проверка плавности капчи</h1>
+ <p>Посмотрим, насколько плавно ваш телефон работает с фоновой проверкой. Замер займёт не больше 20 секунд.</p>
+ <p class="muted">Первые 2 секунды идут без нагрузки. Затем последовательно выполняются 3 проверки по 16 МиБ. В обычной игре проверка только одна.</p>
+ <div class="card">
+  <div id="status" role="status" aria-live="polite">Нажмите «Начать замер».</div>
+  <p class="small"><span id="phase">Ожидание</span><span class="counter" id="time">0,0 с</span></p>
+  <canvas id="scene" width="640" height="200" aria-label="Плавно движущийся круг"></canvas>
+  <p class="small">Несколько раз нажмите большую кнопку во время каждой части замера.</p>
+  <button id="tap" type="button" disabled>Нажимайте здесь</button>
+  <div class="buttons"><button id="start" type="button">Начать замер</button><button id="stop" type="button" disabled>Остановить</button></div>
+ </div>
+ <p class="muted">При закрытии или сворачивании страницы работа остановится. Результаты никуда не отправляются и остаются на устройстве.</p>
+ <label for="report">Результат этого замера</label>
+ <textarea id="report" readonly spellcheck="false" placeholder="Здесь появятся результаты после замера."></textarea>
+ <div class="buttons"><button id="copy" type="button" disabled>Скопировать результат</button></div>
+ <p class="muted">Это эмпирический замер на этом устройстве, а не гарантия для всех телефонов. Время касания считается до следующего кадра браузера, без измерения задержки самого экрана.</p>
+</main>
+<script id="fixtures" type="application/json">[{"counter":8,"challenge":{"parameters":{"algorithm":"ARGON2ID","cost":1,"data":{"purpose":"local-phone-performance-only","sample":8,"version":"0.43.0"},"keyLength":32,"keyPrefix":"d765366c8e0f4e4652f6a249e08860a7","keySignature":"4c058beba89b51b46db52cad6b0fe8303a43d535749374582e435c6c7f41e697","memoryCost":16384,"nonce":"71a5860f3829f38c8abfe57d81590abf","parallelism":1,"salt":"0b91bf29af5e000ca845d20b5fcd5ec4"},"signature":"31fd1dd93ac6254eb0274020480b0443c27a0bd7d3244e9c63529ea163b90090"}},{"counter":16,"challenge":{"parameters":{"algorithm":"ARGON2ID","cost":1,"data":{"purpose":"local-phone-performance-only","sample":16,"version":"0.43.0"},"keyLength":32,"keyPrefix":"52781a8691b3eef0655fd4b7fff51103","keySignature":"ca3254f010d272c58b58bfa29a0ca2feb36dbb7c94b89b3edda92f44c52a871f","memoryCost":16384,"nonce":"dfc8395c1b11c4f65bae2dc4fc8dabea","parallelism":1,"salt":"490d3b93e4c176c1e6d618184a855712"},"signature":"f478b19c4f7c725496ad2cc9bb8c7ba9c30992d4434998bb1c79d90ecc5c21e6"}},{"counter":24,"challenge":{"parameters":{"algorithm":"ARGON2ID","cost":1,"data":{"purpose":"local-phone-performance-only","sample":24,"version":"0.43.0"},"keyLength":32,"keyPrefix":"27e7c9542980c797b368ca0125d7b15e","keySignature":"d317b54934b9b1c72f8c131f1f8805cf1db3b52d07c248cbfb794ec113efaea3","memoryCost":16384,"nonce":"9f0e5f0347c79cd5355baf4e13030949","parallelism":1,"salt":"40359759c2e5d9f8d9602a1d2cb4af4e"},"signature":"3ef22512b7b372fb6e9b1aee7f5f677f5a2fa4a7bf86b06662518a71728756e5"}}]</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),fixtures=JSON.parse($('fixtures').textContent);
+const canvas=$('scene'),ctx=canvas.getContext('2d');
+let current=null,generation=0;
+const number=value=>Number.isFinite(value)?value.toFixed(1).replace('.',','):'нет данных';
+function p95(values){if(!values.length)return null;const sorted=[...values].sort((a,b)=>a-b);return sorted[Math.ceil(sorted.length*.95)-1];}
+function stats(sample){const sum=sample.frames.reduce((a,b)=>a+b,0);return {fps:sum?1000*sample.frames.length/sum:null,frame95:p95(sample.frames),input95:p95(sample.inputs),taps:sample.inputs.length};}
+function buildReport(r,reason){
+ const baseline=stats(r.baseline),work=stats(r.work);
+ const lines=['Проверка плавности капчи 0.44.0','Эмпирический замер этого устройства',
+  'Параметры: Argon2id, 16 МиБ, 1 поток, cost 1','В игре 1 проверка, в замере до 3 последовательных проверок.',
+  'Итог: '+reason,'Общее время: '+number((performance.now()-r.started)/1000)+' с','',
+  'Без нагрузки:', 'FPS: '+number(baseline.fps),'Кадр p95: '+number(baseline.frame95)+' мс',
+  'Касание до кадра p95: '+(baseline.taps?number(baseline.input95)+' мс':'нет касаний'),'Касаний: '+baseline.taps,'',
+  'С фоновой проверкой:','FPS: '+number(work.fps),'Кадр p95: '+number(work.frame95)+' мс',
+  'Касание до кадра p95: '+(work.taps?number(work.input95)+' мс':'нет касаний'),'Касаний: '+work.taps,'',
+  'Последовательные проверки:'];
+ fixtures.forEach((f,i)=>{const entry=r.solves[i];lines.push((i+1)+'. Образец '+f.counter+': '+(entry?number(entry.elapsed)+' мс, решение получено':'не завершён'));});
+ lines.push('','Данные не отправлялись. Результат относится только к этому замеру.');
+ return lines.join('\n');
+}
+function finish(r,reason){
+ if(current!==r)return;
+ current=null;generation++;clearTimeout(r.deadline);clearTimeout(r.baselineTimer);cancelAnimationFrame(r.frame);
+ if(r.worker){r.worker.onmessage=null;r.worker.onerror=null;r.worker.terminate();r.worker=null;}
+ r.pendingInputs=[];$('report').value=buildReport(r,reason);$('start').disabled=false;$('stop').disabled=true;$('tap').disabled=true;$('copy').disabled=false;
+ $('status').textContent=reason;$('phase').textContent='Замер завершён';
+}
+function animate(r,now){
+ if(current!==r)return;
+ const elapsed=now-r.started;
+ if(elapsed>=20000){finish(r,'Достигнут предел 20 секунд.');return;}
+ const sample=r.phase==='baseline'?r.baseline:r.work;
+ if(r.previous!==null&&r.previousPhase===r.phase)sample.frames.push(now-r.previous);
+ r.previous=now;r.previousPhase=r.phase;
+ for(const input of r.pendingInputs.splice(0))sample.inputs.push(Math.max(0,now-input));
+ ctx.clearRect(0,0,canvas.width,canvas.height);ctx.fillStyle='#153742';ctx.fillRect(0,88,canvas.width,24);
+ const x=canvas.width/2+Math.sin(elapsed/850)*canvas.width*.36;
+ ctx.fillStyle=now-r.lastTap<180?'#e7f2a0':'#78d5bf';ctx.beginPath();ctx.arc(x,100,24,0,Math.PI*2);ctx.fill();
+ if(now-r.lastText>100){$('time').textContent=number(elapsed/1000)+' с';r.lastText=now;}
+ r.frame=requestAnimationFrame(time=>animate(r,time));
+}
+function runSample(r,index){
+ if(current!==r)return;
+ if(index>=fixtures.length){finish(r,'Все проверки завершены.');return;}
+ if(performance.now()-r.started>=20000){finish(r,'Достигнут предел 20 секунд.');return;}
+ $('status').textContent='Идёт фоновая проверка '+(index+1)+' из 3. Продолжайте нажимать кнопку.';
+ $('phase').textContent='Проверка '+(index+1)+' из 3';
+ let worker;
+ try{worker=new Worker(new URL('./proof-worker.js?v=0.44.0',location.href));}
+ catch{finish(r,'Проверка недоступна в этом браузере. Откройте ссылку заново.');return;}
+ r.worker=worker;const started=performance.now();
+ worker.onerror=event=>{event.preventDefault();finish(r,'Не удалось запустить фоновую проверку.');};
+ worker.onmessageerror=()=>finish(r,'Не удалось получить результат фоновой проверки.');
+ worker.onmessage=event=>{
+  if(current!==r||r.worker!==worker)return;
+  const data=event.data;
+  if(data?.type!=='solution'||data.solution?.counter!==fixtures[index].counter||typeof data.solution?.derivedKey!=='string'){
+   finish(r,'Фоновая проверка не завершилась.');return;
+  }
+  r.solves[index]={elapsed:performance.now()-started};worker.onmessage=null;worker.onerror=null;worker.terminate();r.worker=null;
+  runSample(r,index+1);
+ };
+ worker.postMessage({type:'solve',challenge:fixtures[index].challenge});
+}
+$('start').addEventListener('click',()=>{
+ if(current)return;
+ const r={id:++generation,started:performance.now(),phase:'baseline',previous:null,previousPhase:null,lastText:0,lastTap:-1000,
+  baseline:{frames:[],inputs:[]},work:{frames:[],inputs:[]},pendingInputs:[],solves:[],worker:null};
+ current=r;$('report').value='';$('start').disabled=true;$('stop').disabled=false;$('tap').disabled=false;$('copy').disabled=true;$('copy').textContent='Скопировать результат';
+ $('status').textContent='Первые 2 секунды без нагрузки. Нажмите большую кнопку несколько раз.';$('phase').textContent='Без нагрузки';
+ r.deadline=setTimeout(()=>finish(r,'Достигнут предел 20 секунд.'),20000);
+ r.baselineTimer=setTimeout(()=>{if(current!==r)return;r.phase='work';r.previous=null;r.pendingInputs=[];runSample(r,0);},2000);
+ r.frame=requestAnimationFrame(time=>animate(r,time));
+});
+function input(event){
+ const r=current;if(!r)return;
+ let at=Number(event.timeStamp),now=performance.now();
+ if(at>now+86400000)at-=performance.timeOrigin;
+ if(!Number.isFinite(at)||at<0||at>now+1000)at=now;
+ r.pendingInputs.push(at);r.lastTap=now;
+}
+$('tap').addEventListener('pointerdown',input);
+$('tap').addEventListener('keydown',event=>{if(!event.repeat&&['Enter',' '].includes(event.key))input(event);});
+$('stop').addEventListener('click',()=>{if(current)finish(current,'Остановлено пользователем.');});
+window.addEventListener('pagehide',()=>{if(current)finish(current,'Остановлено при закрытии страницы.');});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&current)finish(current,'Остановлено при сворачивании страницы.');});
+$('copy').addEventListener('click',async()=>{
+ try{await navigator.clipboard.writeText($('report').value);$('copy').textContent='Скопировано';}
+ catch{$('report').focus();$('report').select();$('copy').textContent='Выделено, скопируйте текст';}
+});
+ctx.fillStyle='#78d5bf';ctx.beginPath();ctx.arc(canvas.width/2,100,24,0,Math.PI*2);ctx.fill();
+</script>
+</html>
