@@ -6,6 +6,7 @@ from datetime import timedelta
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import altcha
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -31,7 +32,8 @@ from tg_drop_bot.services.dates import utc_now
 
 @pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="PostgreSQL required")
 @pytest.mark.parametrize("kind", ["frog", "invaders"])
-async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind):
+@pytest.mark.parametrize("work", [False, True])
+async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind, work):
     engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
     schema = "local_test_" + uuid4().hex
     async with engine.begin() as c:
@@ -74,6 +76,7 @@ async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind):
         FROG_GAME_PATH="/test/game",
         FREE_GAME_PATH="/test/play",
         LOCAL_GAME_EXPERIMENT_ENABLED=True,
+        LOCAL_GAME_PROOF_ENABLED=work,
     )
     bot, app = AsyncMock(), web.Application()
     frog_web.register_game_routes(app, settings, sessions, bot)
@@ -132,8 +135,11 @@ async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind):
             )
         async with TestClient(TestServer(app)) as client:
             wires: dict[tuple[str, int], dict] = {}
+            proofs: dict[str, dict] = {}
 
             async def post(action, **data):
+                if action == "finish" and work:
+                    data["proof"] = proofs[data["ticket"]]
                 if "actions" in data:
                     actions = data.pop("actions")
                     wire = wires[(data["ticket"], data["seq"])]
@@ -157,6 +163,12 @@ async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind):
                 )
                 if response.status == 200:
                     value = await response.json()
+                    if "proof" in value:
+                        solution = altcha.solve_challenge(
+                            altcha.Challenge.from_dict(value["proof"]), timeout=3,
+                        )
+                        assert solution is not None
+                        proofs[value["ticket"]] = solution.to_dict()
                     if "wire" in value:
                         ticket = value.get("ticket") or data["ticket"]
                         wires[(ticket, value["seq"])] = value["wire"]

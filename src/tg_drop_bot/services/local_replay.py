@@ -22,6 +22,7 @@ from tg_drop_bot.config import Settings
 from tg_drop_bot.services.frog import validate_init_data
 from tg_drop_bot.services.game_admission import GameAdmission
 from tg_drop_bot.services.game_page import require_current_game_client
+from tg_drop_bot.services.game_proof import GameProof
 from tg_drop_bot.services.game_runtime import quota, read_game_request
 
 RATE, CHUNK, HORIZON, MAX_TICKS = 30, 60, 240, 3600
@@ -184,6 +185,7 @@ class ReplayVerifier:
 
 
 VERIFIER = web.AppKey("local_replay_verifier", ReplayVerifier)
+WORK_PROOF = web.AppKey("local_game_work_proof", GameProof)
 
 
 def register_local_replay(
@@ -202,6 +204,64 @@ def register_local_replay(
         app[VERIFIER] = ReplayVerifier()
     verifier = app[VERIFIER]
     admission = GameAdmission(redis)
+    if settings.local_game_proof_enabled and WORK_PROOF not in app:
+        app[WORK_PROOF] = GameProof(redis, settings)
+
+    async def finalize(record: dict, result: dict, response: dict, now: float) -> None:
+        # Seal an already checked outcome before a database/queue callback. A
+        # temporary callback failure must not make a late retry replay inputs.
+        record.update(done=True, finalizing_result=result, response=response)
+        await redis.set("localrun:session:" + record["claims"]["sid"], json.dumps(record),
+                        ex=max(1, math.ceil(record["expires"] - now)))
+        await complete_finalization(record, now)
+
+    async def complete_finalization(record: dict, now: float) -> None:
+        result, response = record["finalizing_result"], record["response"]
+        claims = record["claims"]
+        response.update(status=result["status"], verified=result["status"] == "won")
+        if result["status"] == "won":
+            if not free:
+                record["cohort"] = await admission.observe(
+                    record["owner"], claims["gid"], claims["game"], record["actions"], now,
+                )
+            response["receipt"] = sign_ticket(
+                claims | {"purpose": "verified-result", "tick": result["tick"], "verified": True},
+                settings,
+            )
+        # Only an authoritative game result and, when enabled, its verified
+        # account/session-bound work proof can reach registration.
+        if result["status"] != "playing":
+            response.update(await finish(record, result))
+        else:
+            response["status"] = "rejected"
+        record.pop("finalizing_result")
+        record.pop("pending_result", None)
+        await redis.set("localrun:session:" + claims["sid"], json.dumps(record),
+                        ex=max(1, min(15, math.ceil(record["expires"] - now))))
+
+    async def check_work(record: dict, data: dict, now: float) -> None:
+        claims = record["claims"]
+        await app[WORK_PROOF].verify(
+            record["proof_challenge"], data["proof"], record["owner"],
+            claims["gid"], claims["sid"], now,
+        )
+        record["proof_accepted"] = True
+
+    async def complete_game_check(record: dict, now: float) -> None:
+        response = record["response"]
+        result = await verifier.verify(record, record["until"])
+        record.pop("checking_result")
+        if result["status"] == "won" and record["claims"].get("work"):
+            if record.get("proof_accepted"):
+                await finalize(record, result, response, now)
+                return
+            record["pending_result"] = result
+            record["wire"] = new_wire()
+            response.update(status="proof-pending", wire=record["wire"])
+            await redis.set("localrun:session:" + record["claims"]["sid"], json.dumps(record),
+                            ex=max(1, math.ceil(record["expires"] - now)))
+        else:
+            await finalize(record, result, response, now)
 
     async def api(request: web.Request) -> web.Response:
         try:
@@ -243,6 +303,12 @@ def register_local_replay(
             if expiry <= now:
                 raise ValueError("expired flow")
             sid = secrets.token_urlsafe(24)
+            challenge = None
+            if settings.local_game_proof_enabled and not free:
+                challenge = await app[WORK_PROOF].issue(owner, gid, sid, expiry)
+                # Generation must not eat the player's local simulation time.
+                now = time.time()
+                game.update(started=now, checked=now)
             claims = {
                 "sub": owner,
                 "sid": sid,
@@ -254,6 +320,7 @@ def register_local_replay(
                 "v": __version__,
                 "free": free,
                 "purpose": "play",
+                "work": challenge is not None,
             }
             ticket = sign_ticket(claims, settings)
             current = f"localrun:current:{owner}:{gid}"
@@ -274,10 +341,12 @@ def register_local_replay(
                 "current": current,
                 "wire": new_wire(),
             }
+            if challenge is not None:
+                record["proof_challenge"] = challenge
             grant(record, 0)
             await redis.set("localrun:session:" + sid, json.dumps(record), ex=60)
             await redis.set(current, sid, ex=120)
-            return {
+            response = {
                 "ticket": ticket,
                 "config": record["config"],
                 "grants": record["grants"],
@@ -286,7 +355,10 @@ def register_local_replay(
                 "seconds": max(0, expiry - now),
                 "wire": record["wire"],
             }
-        if action not in ("checkpoint", "finish"):
+            if challenge is not None:
+                response["proof"] = challenge
+            return response
+        if action not in ("checkpoint", "finish", "prove"):
             raise web.HTTPNotFound()
         claims = read_ticket(data["ticket"], owner, settings, now)
         if claims["free"] != free:
@@ -305,7 +377,9 @@ def register_local_replay(
             raise ValueError("replaced or expired session")
         digest = hashlib.sha256(
             json.dumps(
-                {k: data.get(k) for k in ("seq", "until", "nonce", "frame", "actions", "opened")}
+                {k: data.get(k) for k in (
+                    "seq", "until", "nonce", "frame", "actions", "opened", "proof",
+                )}
                 | {"action": action},
                 sort_keys=True,
                 separators=(",", ":"),
@@ -315,9 +389,31 @@ def register_local_replay(
         if type(seq) is not int or type(until) is not int:
             raise ValueError("invalid sequence")
         if seq == record["seq"] - 1 and record.get("last_hash") == digest:
+            if record.get("checking_result"):
+                await complete_game_check(record, now)
+            elif record.get("finalizing_result"):
+                await complete_finalization(record, now)
             return record["response"]
         if seq != record["seq"] or record.get("done"):
             raise web.HTTPConflict(text="Запись партии уже принята или заменена.")
+        if action == "prove":
+            if (
+                not record.get("pending_result") or not claims.get("work")
+                or until != record["until"] or "frame" in data or "actions" in data
+                or not isinstance(data.get("nonce"), str)
+                or not hmac.compare_digest(data["nonce"], record["wire"]["nonce"])
+            ):
+                raise ValueError("no sealed game awaiting work proof")
+            await check_work(record, data, now)
+            response = {"seq": seq + 1, "until": until, "game": claims["game"],
+                        "difficulty": claims["difficulty"]}
+            record.update(seq=seq + 1, last_hash=digest)
+            await finalize(record, record["pending_result"], response, now)
+            return response
+        if record.get("pending_result"):
+            raise web.HTTPConflict(text="Игра завершена. Ожидается фоновая проверка.")
+        if record.get("checking_result"):
+            raise web.HTTPConflict(text="Результат партии ещё проверяется.")
         actions = decode_frame(data, record)
         elapsed = (now - record["issued"]) * RATE
         if not (record["until"] <= until <= min(MAX_TICKS, elapsed + 15)):
@@ -341,32 +437,25 @@ def register_local_replay(
             "game": claims["game"],
             "difficulty": claims["difficulty"],
         }
+        if (claims.get("work") and not record.get("proof_accepted")
+                and data.get("proof") is not None):
+            await check_work(record, data, now)
+        if record.get("proof_accepted"):
+            response["proofAccepted"] = True
         if action == "finish":
-            result = await verifier.verify(record, until)
-            record["done"] = True
-            response.update(status=result["status"], verified=result["status"] == "won")
-            if result["status"] == "won":
-                if not free:
-                    record["cohort"] = await admission.observe(
-                        owner, claims["gid"], claims["game"], record["actions"], now,
-                    )
-                response["receipt"] = sign_ticket(
-                    claims
-                    | {"purpose": "verified-result", "tick": result["tick"], "verified": True},
-                    settings,
-                )
-            # Registration can only be reached through this freshly calculated server result.
-            if result["status"] != "playing":
-                response.update(await finish(record, result))
-            else:
-                response["status"] = "rejected"
+            record.update(checking_result=True, response=response)
+            await redis.set(key, json.dumps(record),
+                            ex=max(1, math.ceil(record["expires"] - now)))
+            await complete_game_check(record, now)
         else:
             grant(record, until)
             response["grants"] = record["grants"]
             record["wire"] = new_wire()
             response["wire"] = record["wire"]
         record["response"] = response
-        ttl = max(1, min(15 if record.get("done") else 60, math.ceil(record["expires"] - now)))
+        maximum = (120 if record.get("pending_result") or record.get("checking_result")
+                   else 15 if record.get("done") else 60)
+        ttl = max(1, min(maximum, math.ceil(record["expires"] - now)))
         await redis.set(key, json.dumps(record), ex=ttl)
         return response
 

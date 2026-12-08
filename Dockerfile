@@ -5,6 +5,7 @@ RUN npm ci
 COPY frontend/src.jsx frontend/wind.mjs frontend/beacon.mjs frontend/lasers.mjs frontend/game_runtime.mjs ./
 COPY frontend/live_game.mjs frontend/invaders.jsx frontend/invaders_runtime.mjs ./
 COPY frontend/local_engine.mjs frontend/local_games.jsx frontend/local_draw.mjs frontend/local_wire.mjs ./
+COPY frontend/game_proof_client.mjs frontend/game_proof_worker.mjs ./
 RUN npm run build
 
 FROM ghcr.io/astral-sh/uv:0.6.1-python3.12-bookworm AS builder

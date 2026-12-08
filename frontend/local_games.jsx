@@ -3,6 +3,7 @@ import {newLocalGame,stepLocal,RATE} from './local_engine.mjs';
 import {drawLocalFrog} from './local_draw.mjs';
 import {drawArena} from './invaders.jsx';
 import {encodeFrame,validateWire} from './local_wire.mjs';
+import {createGameProof} from './game_proof_client.mjs';
 
 export function LocalGames(){
  const tg=window.Telegram?.WebApp,free=location.pathname.endsWith('/play/');
@@ -80,8 +81,18 @@ export function LocalGames(){
    const reply=await post('start',{game:kind,difficulty,giveaway},abort.signal);
    if(!mounted.current||generation.current!==id)return;
    const game=newLocalGame(reply.config);
-   run.current={game,grants:reply.grants,ticket:reply.ticket,wire:validateWire(reply.wire),seq:0,events:[],inputs:new Map(),
+   const r={game,grants:reply.grants,ticket:reply.ticket,wire:validateWire(reply.wire),seq:0,events:[],inputs:new Map(),
     inFlight:false,finished:false,rendered:false,abort,id,deadline:performance.now()+reply.seconds*1000};
+   run.current=r;
+   if(reply.proof){
+    const url=new URL(`assets/proof-worker.js?v=${encodeURIComponent(version)}`,location.href);
+    r.proofTask=createGameProof(reply.proof,{signal:abort.signal,url});
+    r.proofPromise=r.proofTask.promise;
+    r.proofPromise.then(solution=>{r.proofSolution=solution;},error=>{
+     r.proofError=error;
+     if(run.current===r&&!r.finished&&!r.abort.signal.aborted&&error.name!=='AbortError')setMessage(error.message);
+    });
+   }
    pendingStart.current=null;
    hop.current={from:game.y||0,to:game.y||0,at:performance.now()};
    setMessage('');setBusy(false);refresh();wake.current();
@@ -95,6 +106,15 @@ export function LocalGames(){
   if(last?.[0]===tick)r.events[r.events.length-1]=value;else r.events.push(value);
   r.inputs.set(tick,value);
  }
+ function finishResult(r,reply){
+  r.finished=true;r.proofTask?.cancel();
+  if(reply.verified&&r.game.status==='won'){
+   setMessage(free?'Победа подтверждена сервером!':reply.registration==='registered'?'Ваше участие засчитано.':'Победа подтверждена. Бот сообщит результат проверки подписки.');
+   if(!free)offer(r.abort.signal).catch(()=>{});
+  }else if(reply.status==='lost')setMessage(r.game.kind==='frog'?'Попадание! Попробуйте ещё.':'Корабль сбит. Попробуйте ещё раз.');
+  else if(reply.status==='expired')setMessage('Время вышло. Начните новую партию.');
+  else setMessage('Сервер не подтвердил прохождение. Начните новую партию.');
+ }
  async function sync(){
   const r=run.current;if(!r||r.inFlight||r.finished)return;
   r.inFlight=true;
@@ -102,21 +122,26 @@ export function LocalGames(){
   if(action==='finish')setBusy(true);
   const events=r.events.filter(a=>a[0]<=until);
   try{
-   const reply=await post(action,{ticket:r.ticket,seq:r.seq,until,
-    nonce:r.wire.nonce,frame:encodeFrame(r.game.kind,events,r.wire),opened:r.rendered===true},r.abort.signal);
+   let reply=await post(action,{ticket:r.ticket,seq:r.seq,until,
+    nonce:r.wire.nonce,frame:encodeFrame(r.game.kind,events,r.wire),opened:r.rendered===true,
+    ...(r.proofSolution&&!r.proofAccepted?{proof:r.proofSolution}:{})},r.abort.signal);
    if(run.current!==r)return;
    r.seq=reply.seq;r.events=r.events.filter(a=>a[0]>until);
-   if(reply.grants){r.wire=validateWire(reply.wire);Object.assign(r.grants,reply.grants);setMessage('');}
+   if(reply.proofAccepted===true)r.proofAccepted=true;
+   if(reply.grants){r.wire=validateWire(reply.wire);Object.assign(r.grants,reply.grants);setMessage(r.proofError?.message||'');}
    if(action==='finish'){
-    r.finished=true;
-    if(reply.verified&&r.game.status==='won'){
-     setMessage(free?'Победа подтверждена сервером!':reply.registration==='registered'?'Ваше участие засчитано.':'Победа подтверждена. Бот сообщит результат проверки подписки.');
-     if(!free)offer(r.abort.signal).catch(()=>{});
-    }else if(reply.status==='lost')setMessage(r.game.kind==='frog'?'Попадание! Попробуйте ещё.':'Корабль сбит. Попробуйте ещё раз.');
-    else if(reply.status==='expired')setMessage('Время вышло. Начните новую партию.');
-    else setMessage('Сервер не подтвердил прохождение. Начните новую партию.');
+    if(reply.status==='proof-pending'){
+     if(!r.proofPromise)throw Error('Фоновая проверка недоступна. Начните новую партию.');
+     r.wire=validateWire(reply.wire);setMessage('Игра пройдена. Завершаю фоновую проверку...');
+     const solution=await r.proofPromise;
+     if(run.current!==r||r.abort.signal.aborted)return;
+     reply=await post('prove',{ticket:r.ticket,seq:r.seq,until,nonce:r.wire.nonce,proof:solution},r.abort.signal);
+     if(run.current!==r)return;
+     r.seq=reply.seq;
+    }
+    finishResult(r,reply);
    }
-  }catch(error){if(run.current===r&&!r.abort.signal.aborted){r.game.status='error';r.finished=true;setMessage(error.message);refresh();wake.current();}}
+  }catch(error){if(run.current===r&&!r.abort.signal.aborted){r.game.status='error';r.finished=true;r.proofTask?.cancel();setMessage(error.message);refresh();wake.current();}}
   finally{r.inFlight=false;if(run.current===r){if(action==='finish')setBusy(false);if(!r.finished&&r.game.status!=='playing')sync();}}
  }
  useEffect(()=>{

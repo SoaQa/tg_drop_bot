@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     local_game_experiment_enabled: bool = Field(
         default=False, alias="LOCAL_GAME_EXPERIMENT_ENABLED",
     )
+    local_game_proof_enabled: bool = Field(default=False, alias="LOCAL_GAME_PROOF_ENABLED")
     free_game_path: Literal["/play", "/test/play"] = Field(
         default="/play", alias="FREE_GAME_PATH",
     )
@@ -84,6 +85,8 @@ class Settings(BaseSettings):
         return f"{self.webhook_url.rstrip('/')}{self.webhook_path}"
 
     def validate_runtime(self) -> None:
+        if self.local_game_proof_enabled and not self.local_game_experiment_enabled:
+            raise RuntimeError("Local proof requires the isolated local game experiment")
         if self.local_game_experiment_enabled and (
             self.free_game_path != "/test/play" or self.frog_game_path != "/test/game"
             or not self.free_game_selection_enabled or not self.captcha_game_selection_enabled
