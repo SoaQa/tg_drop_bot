@@ -20,12 +20,52 @@ from redis.exceptions import RedisError
 from tg_drop_bot import __version__
 from tg_drop_bot.config import Settings
 from tg_drop_bot.services.frog import validate_init_data
+from tg_drop_bot.services.game_admission import GameAdmission
 from tg_drop_bot.services.game_page import require_current_game_client
 from tg_drop_bot.services.game_runtime import quota, read_game_request
 
 RATE, CHUNK, HORIZON, MAX_TICKS = 30, 60, 240, 3600
 Start = Callable[[dict, dict], Awaitable[dict]]
 Finish = Callable[[dict, dict], Awaitable[dict]]
+
+
+def new_wire() -> dict:
+    return {
+        "nonce": secrets.token_urlsafe(24),
+        "codes": secrets.SystemRandom().sample(range(1, 65536), 5),
+    }
+
+
+def decode_frame(data: dict, record: dict) -> list:
+    wire = record["wire"]
+    nonce, frame = data.get("nonce"), data.get("frame")
+    if (
+        "actions" in data or not isinstance(nonce, str)
+        or not hmac.compare_digest(nonce, wire["nonce"])
+        or not isinstance(frame, str) or len(frame) > 12000
+    ):
+        raise ValueError("invalid frame binding")
+    try:
+        values = json.loads(base64.b64decode(frame, validate=True))
+    except (ValueError, UnicodeError) as error:
+        raise ValueError("invalid frame encoding") from error
+    if not isinstance(values, list) or len(values) > 128:
+        raise ValueError("invalid frame shape")
+    codes = wire["codes"]
+    actions = []
+    for value in values:
+        if not isinstance(value, list) or any(type(v) is not int for v in value):
+            raise ValueError("invalid frame value")
+        if record["claims"]["game"] == "frog":
+            if len(value) != 2 or value[1] != codes[0]:
+                raise ValueError("invalid jump code")
+            actions.append([value[0], "up"])
+        else:
+            if (len(value) != 3 or value[1] not in codes[1:4]
+                    or value[2] not in (codes[0], codes[4])):
+                raise ValueError("invalid control code")
+            actions.append([value[0], codes.index(value[1]) - 2, value[2] == codes[4]])
+    return actions
 
 
 def encoded(value: bytes) -> str:
@@ -143,6 +183,9 @@ class ReplayVerifier:
             self.slots.release()
 
 
+VERIFIER = web.AppKey("local_replay_verifier", ReplayVerifier)
+
+
 def register_local_replay(
     app: web.Application,
     settings: Settings,
@@ -155,7 +198,10 @@ def register_local_replay(
 ) -> None:
     if settings.free_game_path != "/test/play" or settings.frog_game_path != "/test/game":
         raise RuntimeError("Local replay experiment is restricted to test paths")
-    verifier = ReplayVerifier()
+    if VERIFIER not in app:
+        app[VERIFIER] = ReplayVerifier()
+    verifier = app[VERIFIER]
+    admission = GameAdmission(redis)
 
     async def api(request: web.Request) -> web.Response:
         try:
@@ -190,7 +236,7 @@ def register_local_replay(
                 or (gid != 0 if free else not 0 < gid < 2**31)
             ):
                 raise ValueError("invalid start")
-            await quota(redis, f"localrun:start:{owner}:{int(now) // 60}", 20, 120)
+            await admission.acquire(owner, "free" if free else "raffle")
             game = await start(data, user)
             now = time.time()
             expiry = min(now + 120, game.get("flow_expires_at", now + 120))
@@ -226,6 +272,7 @@ def register_local_replay(
                 "seq": 0,
                 "grants": {},
                 "current": current,
+                "wire": new_wire(),
             }
             grant(record, 0)
             await redis.set("localrun:session:" + sid, json.dumps(record), ex=60)
@@ -237,6 +284,7 @@ def register_local_replay(
                 "seq": 0,
                 "until": 0,
                 "seconds": max(0, expiry - now),
+                "wire": record["wire"],
             }
         if action not in ("checkpoint", "finish"):
             raise web.HTTPNotFound()
@@ -257,18 +305,20 @@ def register_local_replay(
             raise ValueError("replaced or expired session")
         digest = hashlib.sha256(
             json.dumps(
-                {k: data.get(k) for k in ("seq", "until", "actions")} | {"action": action},
+                {k: data.get(k) for k in ("seq", "until", "nonce", "frame", "actions", "opened")}
+                | {"action": action},
                 sort_keys=True,
                 separators=(",", ":"),
             ).encode()
         ).hexdigest()
-        seq, until, actions = data.get("seq"), data.get("until"), data.get("actions")
-        if type(seq) is not int or type(until) is not int or not isinstance(actions, list):
+        seq, until = data.get("seq"), data.get("until")
+        if type(seq) is not int or type(until) is not int:
             raise ValueError("invalid sequence")
         if seq == record["seq"] - 1 and record.get("last_hash") == digest:
             return record["response"]
         if seq != record["seq"] or record.get("done"):
             raise web.HTTPConflict(text="Запись партии уже принята или заменена.")
+        actions = decode_frame(data, record)
         elapsed = (now - record["issued"]) * RATE
         if not (record["until"] <= until <= min(MAX_TICKS, elapsed + 15)):
             raise ValueError("fast forward or rollback")
@@ -281,6 +331,8 @@ def register_local_replay(
         if until and str((until - 1) // CHUNK) not in record["grants"]:
             raise ValueError("unissued future")
         record["actions"].extend(actions)
+        # A client claim is a weak diagnostic signal, never proof of humanity.
+        record["client_opened"] = record.get("client_opened", False) or data.get("opened") is True
         record.update(until=until, seq=seq + 1, last_hash=digest)
         response = {
             "seq": seq + 1,
@@ -294,6 +346,10 @@ def register_local_replay(
             record["done"] = True
             response.update(status=result["status"], verified=result["status"] == "won")
             if result["status"] == "won":
+                if not free:
+                    record["cohort"] = await admission.observe(
+                        owner, claims["gid"], claims["game"], record["actions"], now,
+                    )
                 response["receipt"] = sign_ticket(
                     claims
                     | {"purpose": "verified-result", "tick": result["tick"], "verified": True},
@@ -307,6 +363,8 @@ def register_local_replay(
         else:
             grant(record, until)
             response["grants"] = record["grants"]
+            record["wire"] = new_wire()
+            response["wire"] = record["wire"]
         record["response"] = response
         ttl = max(1, min(15 if record.get("done") else 60, math.ceil(record["expires"] - now)))
         await redis.set(key, json.dumps(record), ex=ttl)

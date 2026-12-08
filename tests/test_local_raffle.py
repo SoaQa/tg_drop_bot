@@ -1,3 +1,5 @@
+import base64
+import json
 import os
 import time
 from datetime import timedelta
@@ -22,7 +24,7 @@ from tg_drop_bot.db.models import (
     ParticipationFlow,
     ParticipationJob,
 )
-from tg_drop_bot.services import frog_web, giveaways, participation_worker
+from tg_drop_bot.services import frog_web, giveaways, local_replay, participation_worker
 from tg_drop_bot.services.conditions import ConditionCheck
 from tg_drop_bot.services.dates import utc_now
 
@@ -42,6 +44,12 @@ async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind):
     sessions = async_sessionmaker(scoped, expire_on_commit=False)
     store = TransientRedis()
     monkeypatch.setattr(frog_web.Redis, "from_url", lambda *a, **kw: store)
+    monkeypatch.setattr(local_replay.GameAdmission, "acquire", AsyncMock())
+    monkeypatch.setattr(
+        local_replay.GameAdmission,
+        "observe",
+        AsyncMock(return_value={"owners": 1, "regular": 0}),
+    )
     clock = [time.time()]
     monkeypatch.setattr(frog_web.time, "time", lambda: clock[0])
     monkeypatch.setattr(
@@ -123,9 +131,23 @@ async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind):
                 )
             )
         async with TestClient(TestServer(app)) as client:
+            wires: dict[tuple[str, int], dict] = {}
 
             async def post(action, **data):
-                return await client.post(
+                if "actions" in data:
+                    actions = data.pop("actions")
+                    wire = wires[(data["ticket"], data["seq"])]
+                    codes = wire["codes"]
+                    values = [
+                        [a[0], codes[0]] if kind == "frog"
+                        else [a[0], codes[a[1] + 2], codes[4] if a[2] else codes[0]]
+                        for a in actions
+                    ]
+                    data.update(
+                        nonce=wire["nonce"],
+                        frame=base64.b64encode(json.dumps(values).encode()).decode(),
+                    )
+                response = await client.post(
                     "/test/game/replay/" + action,
                     json={
                         "initData": signed(123, int(clock[0])),
@@ -133,6 +155,12 @@ async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind):
                         **data,
                     },
                 )
+                if response.status == 200:
+                    value = await response.json()
+                    if "wire" in value:
+                        ticket = value.get("ticket") or data["ticket"]
+                        wires[(ticket, value["seq"])] = value["wire"]
+                return response
 
             old = await client.post(
                 "/test/game/api/start",

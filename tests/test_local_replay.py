@@ -30,6 +30,7 @@ async def local_client(monkeypatch):
         FREE_GAME_SELECTION_ENABLED=True,
         LOCAL_GAME_EXPERIMENT_ENABLED=True,
     )
+    monkeypatch.setattr(local_replay.GameAdmission, "acquire", AsyncMock())
     app = web.Application()
     free_game_web.register_free_game_routes(app, settings)
     generator = free_game_web.game_generator(app)
@@ -63,9 +64,22 @@ async def local_client(monkeypatch):
 
     monkeypatch.setattr(local_replay.ReplayVerifier, "verify", verify)
     async with TestClient(TestServer(app)) as client:
+        wires: dict[tuple[str, int], dict] = {}
 
         async def post(action, *, uid=123, **data):
-            return await client.post(
+            if "actions" in data:
+                actions = data.pop("actions")
+                wire = wires.get((data["ticket"], data["seq"])) or next(iter(wires.values()))
+                codes = wire["codes"]
+                values = []
+                for a in actions:
+                    if len(a) == 2:
+                        values.append([a[0], codes[0] if a[1] == "up" else 999999])
+                    else:
+                        values.append([a[0], codes[a[1] + 2], codes[4] if a[2] else codes[0]])
+                data.update(nonce=wire["nonce"],
+                            frame=base64.b64encode(json.dumps(values).encode()).decode())
+            response = await client.post(
                 "/test/play/replay/" + action,
                 json={
                     "initData": signed(uid, int(clock[0])),
@@ -73,6 +87,11 @@ async def local_client(monkeypatch):
                     **data,
                 },
             )
+            if response.status == 200:
+                value = await response.json()
+                if "wire" in value:
+                    wires[(value.get("ticket", data.get("ticket")), value["seq"])] = value["wire"]
+            return response
 
         async def start(kind="frog"):
             response = await post("start", game=kind, difficulty="easy", giveaway=0)
@@ -196,3 +215,84 @@ async def test_sealed_checkpoints_cannot_be_changed_and_only_release_bounded_fut
 def test_experiment_cannot_be_enabled_on_production_paths():
     with pytest.raises(RuntimeError, match="isolated test routes"):
         Settings(LOCAL_GAME_EXPERIMENT_ENABLED=True).validate_runtime()
+
+
+async def test_old_plain_actions_and_nonce_swapping_cannot_bypass_protocol(local_client):
+    _, start, clock, _, _, verifies, client = local_client
+    initial = await start()
+    clock[0] += 0.4
+    common = dict(initData=signed(123, int(clock[0])), clientVersion=__version__,
+                  ticket=initial["ticket"], seq=0, until=10)
+    for fields in (
+        {"actions": [[1, "up"]]},
+        {"nonce": "old-nonce", "frame": "W10="},
+        {"nonce": initial["wire"]["nonce"], "frame": "not base64"},
+    ):
+        response = await client.post("/test/play/replay/finish", json=common | fields)
+        assert response.status == 400
+    assert not verifies
+    assert (await client.post("/test/play/api/start", json=common)).status == 410
+    assert (await client.get("/test/play/socket")).status == 404
+
+
+async def test_rotated_mapping_retry_and_next_frame_work(local_client):
+    post, start, clock, _, _, _, _ = local_client
+    initial = await start()
+    clock[0] += 2
+    data = dict(ticket=initial["ticket"], seq=0, until=60, actions=[])
+    checkpoint = await (await post("checkpoint", **data)).json()
+    assert checkpoint["wire"]["nonce"] != initial["wire"]["nonce"]
+    assert checkpoint["wire"]["codes"] != initial["wire"]["codes"]
+    assert await (await post("checkpoint", **data)).json() == checkpoint
+    clock[0] += 0.4
+    finished = await (await post("finish", ticket=initial["ticket"], seq=1,
+                                until=70, actions=[[61, "up"]])).json()
+    assert finished["verified"]
+
+
+async def test_overload_keeps_current_party_playable(local_client, monkeypatch):
+    post, start, clock, store, _, verifies, _ = local_client
+    initial = await start()
+    before = dict(store.data)
+    monkeypatch.setattr(local_replay.GameAdmission, "acquire", AsyncMock(
+        side_effect=web.HTTPTooManyRequests(headers={"Retry-After": "1"})))
+    assert (await post("start", game="frog", difficulty="easy", giveaway=0)).status == 429
+    keys = [k for k in before if k.startswith(("localrun:session:", "localrun:current:"))]
+    assert all(before[k] == store.data[k] for k in keys)
+    clock[0] += 0.4
+    result = await (await post("finish", ticket=initial["ticket"], seq=0,
+                              until=10, actions=[[1, "up"]])).json()
+    assert result["verified"] and len(verifies) == 1
+
+
+async def test_shared_verifier_and_raffle_callback_are_not_bypassed(local_client):
+    _, _, clock, store, settings, _, _ = local_client
+    app = web.Application()
+    callback = AsyncMock(return_value={"registration": "registered"})
+    free_game_web.register_free_game_routes(app, settings)
+    original = app[local_replay.VERIFIER]
+    local_replay.register_local_replay(
+        app, settings, store, "/test/game",
+        AsyncMock(return_value={"rows": 2, "lanes": [], "y": 0, "difficulty": "easy"}),
+        callback, free=False,
+    )
+    assert app[local_replay.VERIFIER] is original
+    async with TestClient(TestServer(app)) as client:
+        common = dict(initData=signed(987, int(clock[0])), clientVersion=__version__)
+        response = await client.post("/test/game/replay/start", json=common | dict(
+            giveaway=42, game="frog", difficulty="easy"))
+        initial = await response.json()
+        clock[0] += 0.4
+        frame = base64.b64encode(json.dumps([[1, initial["wire"]["codes"][0]]]).encode()).decode()
+        data = common | dict(ticket=initial["ticket"], seq=0, until=10,
+                            nonce=initial["wire"]["nonce"], frame=frame)
+        # Observe is reporting only, never a client-supplied eligibility override.
+        from unittest.mock import patch
+        with patch.object(local_replay.GameAdmission, "observe", AsyncMock(
+            return_value={"owners": 50, "regular": 20},
+        )):
+            response = await client.post("/test/game/replay/finish", json=data)
+            assert (await response.json())["registration"] == "registered"
+            retry = await client.post("/test/game/replay/finish", json=data)
+            assert (await retry.json())["registration"] == "registered"
+        assert callback.await_count == 1

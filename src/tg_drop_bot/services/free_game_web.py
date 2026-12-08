@@ -57,6 +57,8 @@ def register_free_game_routes(app: web.Application, settings: Settings) -> None:
         )
 
     async def api(request: web.Request) -> web.Response:
+        if settings.local_game_experiment_enabled:
+            raise web.HTTPGone(text="Откройте игру заново через /game.")
         try:
             data = await read_game_request(request)
             now = time.time()
@@ -246,7 +248,7 @@ def register_free_game_routes(app: web.Application, settings: Settings) -> None:
                 await pipe.delete(f"freefrog:session:{token}", current).execute()
         return public
 
-    if settings.free_game_selection_enabled:
+    if settings.free_game_selection_enabled and not settings.local_game_experiment_enabled:
         register_frog_socket(app, settings, redis, socket_command, free_game=True)
 
     if settings.local_game_experiment_enabled:

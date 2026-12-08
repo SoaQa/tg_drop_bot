@@ -194,6 +194,7 @@ def register_game_routes(
             "seconds": round(game["checked"] - game["started"], 3),
             "moves": game["moves"],
             "move_count": len(game["moves"]),
+            "client_opened": game.get("client_opened"),
             "lanes": game["lanes"],
             "difficulty": game.get("difficulty", "easy"),
             "game": game.get("game", "frog"),
@@ -809,7 +810,7 @@ def register_game_routes(
     app.router.add_get(f"{prefix}/", page)
     app.router.add_post(f"{prefix}/api/{{action}}", api)
     app.router.add_static(f"{prefix}/assets/", assets / "assets")
-    if settings.frog_live_transport_enabled:
+    if settings.frog_live_transport_enabled and not settings.local_game_experiment_enabled:
         register_frog_socket(app, settings, redis, locked)
 
     if settings.local_game_experiment_enabled:
@@ -844,6 +845,7 @@ def register_game_routes(
             game.update(status=result["status"], checked=record["issued"] + result["tick"] / 30,
                         local_replay=True, moves=[{"t": a[0] / 30, "input": a[1:]}
                                                   for a in record["actions"]])
+            game["client_opened"] = record.get("client_opened", False)
             if result.get("checkpointReached"):
                 game["checkpoint_reached"] = True
             await prepare_result(game)

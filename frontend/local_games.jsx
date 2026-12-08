@@ -2,6 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {newLocalGame,stepLocal,RATE} from './local_engine.mjs';
 import {drawLocalFrog} from './local_draw.mjs';
 import {drawArena} from './invaders.jsx';
+import {encodeFrame,validateWire} from './local_wire.mjs';
 
 export function LocalGames(){
  const tg=window.Telegram?.WebApp,free=location.pathname.endsWith('/play/');
@@ -27,7 +28,7 @@ export function LocalGames(){
  async function post(action,data,signal){
   // Retries use the exact same sealed chunk, sequence and finish request.
   const body=JSON.stringify({...auth,...data});let retries=0;
-  const deadline=performance.now()+(action==='start'?20_000:125_000);
+  const deadline=performance.now()+(action==='start'?60_000:125_000);
   while(!signal.aborted&&performance.now()<deadline){
    const controller=new AbortController();requests.current.add(controller);
    const abort=()=>controller.abort();signal.addEventListener('abort',abort,{once:true});
@@ -36,12 +37,21 @@ export function LocalGames(){
     const response=await fetch(new URL(`replay/${action}`,location.href),{
      method:'POST',headers:{'Content-Type':'application/json'},body,signal:controller.signal,
     });
-    if(!response.ok){const error=new Error(await response.text());error.retryable=response.status>=500||response.status===429;throw error;}
+    if(!response.ok){
+     const error=new Error(await response.text());error.retryable=response.status>=500||response.status===429;
+     if(action==='start'&&response.status===429){
+      error.retryAfter=Math.max(0,Math.min(3000,Number(response.headers.get('Retry-After'))*1000||0));
+      if(mounted.current&&!signal.aborted)setMessage('Сейчас много запусков. Жду свободного места...');
+     }
+     throw error;
+    }
     return await response.json();
    }catch(error){
     if(signal.aborted)throw error;
     if(!error.retryable&&error.name!=='AbortError'&&!(error instanceof TypeError))throw error;
-    await new Promise(resolve=>{const timer=setTimeout(done,Math.min(2000,250*2**Math.min(retries++,3)));
+    const backoff=Math.min(2000,250*2**Math.min(retries++,3));
+    const delay=action==='start'?Math.min(3000,Math.max(backoff,error.retryAfter||0)+100+Math.random()*250):backoff;
+    await new Promise(resolve=>{const timer=setTimeout(done,delay);
      function done(){clearTimeout(timer);signal.removeEventListener('abort',done);resolve();}signal.addEventListener('abort',done,{once:true});});
    }finally{clearTimeout(timeout);signal.removeEventListener('abort',abort);requests.current.delete(controller);}
   }
@@ -70,8 +80,8 @@ export function LocalGames(){
    const reply=await post('start',{game:kind,difficulty,giveaway},abort.signal);
    if(!mounted.current||generation.current!==id)return;
    const game=newLocalGame(reply.config);
-   run.current={game,grants:reply.grants,ticket:reply.ticket,seq:0,events:[],inputs:new Map(),
-    inFlight:false,finished:false,abort,id,deadline:performance.now()+reply.seconds*1000};
+   run.current={game,grants:reply.grants,ticket:reply.ticket,wire:validateWire(reply.wire),seq:0,events:[],inputs:new Map(),
+    inFlight:false,finished:false,rendered:false,abort,id,deadline:performance.now()+reply.seconds*1000};
    pendingStart.current=null;
    hop.current={from:game.y||0,to:game.y||0,at:performance.now()};
    setMessage('');setBusy(false);refresh();wake.current();
@@ -92,10 +102,11 @@ export function LocalGames(){
   if(action==='finish')setBusy(true);
   const events=r.events.filter(a=>a[0]<=until);
   try{
-   const reply=await post(action,{ticket:r.ticket,seq:r.seq,until,actions:events},r.abort.signal);
+   const reply=await post(action,{ticket:r.ticket,seq:r.seq,until,
+    nonce:r.wire.nonce,frame:encodeFrame(r.game.kind,events,r.wire),opened:r.rendered===true},r.abort.signal);
    if(run.current!==r)return;
    r.seq=reply.seq;r.events=r.events.filter(a=>a[0]>until);
-   if(reply.grants){Object.assign(r.grants,reply.grants);setMessage('');}
+   if(reply.grants){r.wire=validateWire(reply.wire);Object.assign(r.grants,reply.grants);setMessage('');}
    if(action==='finish'){
     r.finished=true;
     if(reply.verified&&r.game.status==='won'){
@@ -158,6 +169,8 @@ export function LocalGames(){
      const ship=active?Math.max(12,Math.min(308,g.ship+axis()*182*accumulator)):g.ship;
      drawArena(canvas.current,{...g,fleetVx:g.direction*speed},ship,active?accumulator:0,g.fire&&g.tick%7<2);
     }
+    // Observable client telemetry only; a modified client can forge this flag.
+    if(game&&run.current===r)r.rendered=true;
    }
    if(game?.status==='playing')frame=requestAnimationFrame(draw);
   }
