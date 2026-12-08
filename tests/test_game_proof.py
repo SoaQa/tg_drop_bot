@@ -99,13 +99,20 @@ async def test_parallel_retries_use_one_spent_record_and_do_not_extend_expiratio
     assert store.ttls[spent[0]] == ttl
 
 
-async def test_issue_is_session_bound_and_keeps_hidden_counter_on_server():
-    proof, store, challenge, _ = await issued()
+@pytest.mark.parametrize("counter", [0, 32])
+async def test_issue_is_session_bound_and_keeps_hidden_counter_on_server(monkeypatch, counter):
+    def boundary(limit):
+        assert limit == 33
+        return counter
+
+    monkeypatch.setattr("tg_drop_bot.services.game_proof.secrets.randbelow", boundary)
+    proof, store, challenge, solution = await issued()
     again = await proof.issue("owner", 42, "session", time.time() + 120)
     assert again == challenge
     assert "counter" not in json.dumps(challenge)
     record = json.loads(store.values["gameproof:issued:session"])
-    assert 8 <= record["counter"] <= 24
+    assert record["counter"] == solution["counter"] == counter
+    await proof.verify(challenge, solution, "owner", 42, "session", time.time())
     assert challenge["parameters"]["algorithm"] == "ARGON2ID"
     assert challenge["parameters"]["memoryCost"] == 16384
     with pytest.raises(ValueError):
