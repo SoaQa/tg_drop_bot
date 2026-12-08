@@ -45,7 +45,7 @@ def _load_library() -> ctypes.CDLL:
     try:
         if os.name != "nt" and not sys.platform.startswith("linux"):
             raise OSError("Unsupported native platform")
-        if os.name == "nt":
+        if sys.platform == "win32":
             with os.add_dll_directory(str(path.parent)):
                 library = ctypes.CDLL(str(path))
         else:
