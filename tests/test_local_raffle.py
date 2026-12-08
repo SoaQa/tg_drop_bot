@@ -22,7 +22,7 @@ from tg_drop_bot.db.models import (
     ParticipationFlow,
     ParticipationJob,
 )
-from tg_drop_bot.services import frog_web, participation_worker
+from tg_drop_bot.services import frog_web, giveaways, participation_worker
 from tg_drop_bot.services.conditions import ConditionCheck
 from tg_drop_bot.services.dates import utc_now
 
@@ -47,6 +47,10 @@ async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind):
     monkeypatch.setattr(
         participation_worker,
         "check_participant_conditions",
+        AsyncMock(return_value=ConditionCheck(ok=True, membership_status="member")),
+    )
+    monkeypatch.setattr(
+        giveaways, "check_participant_conditions",
         AsyncMock(return_value=ConditionCheck(ok=True, membership_status="member")),
     )
     settings = Settings(
