@@ -31,12 +31,18 @@ from tg_drop_bot.db.models import (
 from tg_drop_bot.services import frog_web, giveaways, local_replay, participation_worker
 from tg_drop_bot.services.conditions import ConditionCheck
 from tg_drop_bot.services.dates import utc_now
+from tg_drop_bot.services.hashwx_proof import LIBRARY_PATH, HashWXDeriver
 
 
 @pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="PostgreSQL required")
 @pytest.mark.parametrize("kind", ["frog", "invaders"])
-@pytest.mark.parametrize("work", [False, True])
-async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind, work):
+@pytest.mark.parametrize("work,algorithm", [
+    (False, "argon2id"), (True, "argon2id"),
+    pytest.param(True, "hashwx", marks=pytest.mark.skipif(
+        not LIBRARY_PATH.is_file(), reason="HashWX native library build required",
+    )),
+])
+async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind, work, algorithm):
     engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
     schema = "local_test_" + uuid4().hex
     async with engine.begin() as c:
@@ -80,6 +86,7 @@ async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind, wo
         FREE_GAME_PATH="/test/play",
         LOCAL_GAME_EXPERIMENT_ENABLED=True,
         LOCAL_GAME_PROOF_ENABLED=work,
+        LOCAL_GAME_PROOF_ALGORITHM=algorithm,
     )
     bot, app = AsyncMock(), web.Application()
     frog_web.register_game_routes(app, settings, sessions, bot)
@@ -167,9 +174,14 @@ async def test_local_replay_registers_only_a_real_win_once(monkeypatch, kind, wo
                 if response.status == 200:
                     value = await response.json()
                     if "proof" in value:
-                        solution = altcha.solve_challenge(
-                            altcha.Challenge.from_dict(value["proof"]), timeout=3,
-                        )
+                        challenge = altcha.Challenge.from_dict(value["proof"])
+                        if algorithm == "hashwx":
+                            with HashWXDeriver() as deriver:
+                                solution = altcha.solve_challenge(
+                                    challenge, derive_key=deriver.derive, timeout=5,
+                                )
+                        else:
+                            solution = altcha.solve_challenge(challenge, timeout=3)
                         assert solution is not None
                         proofs[value["ticket"]] = solution.to_dict()
                     if "wire" in value:

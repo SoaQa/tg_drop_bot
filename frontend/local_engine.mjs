@@ -1,5 +1,6 @@
 // Canonical deterministic simulation, used by the browser and the server verifier.
 export const RATE=30,CHUNK=60,HORIZON=240,MAX_TICKS=3600;
+export const FROG_HOP_TICKS=5;
 export const clone=value=>JSON.parse(JSON.stringify(value));
 const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
 const mod=(x,n)=>(x%n+n)%n;
@@ -35,7 +36,7 @@ function stepFrog(g,seed,action){
  const factor=.94+(random(seed,1)%13)/100;
  for(const lane of g.lanes)lane.phase=mod(lane.phase+lane.speed*factor/RATE,lane.trackLength||9);
  if(frogCollision(g,g.y)){g.status='lost';return;}
- if(action&&g.tick-g.lastHop>=9){
+ if(action&&g.tick-g.lastHop>=FROG_HOP_TICKS){
   g.lastHop=g.tick;g.y=Math.min(g.rows-1,g.y+1);
   if(frogCollision(g,g.y))g.status='lost';
   else if(g.y===g.rows-1)g.status='won';

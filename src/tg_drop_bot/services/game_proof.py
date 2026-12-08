@@ -16,10 +16,18 @@ import secrets
 import time
 
 import altcha
+from aiohttp import web
 from redis.asyncio import Redis
 
-from tg_drop_bot import __version__
+from tg_drop_bot import __build__
 from tg_drop_bot.config import Settings
+from tg_drop_bot.services.hashwx_proof import (
+    ALG_HASHWX,
+    MAX_COUNTER,
+    HashWXDeriver,
+    HashwxUnavailable,
+    metadata,
+)
 
 MEMORY_KIB, COST, KEY_BYTES = 16_384, 1, 32
 
@@ -35,7 +43,7 @@ def _binding(owner: str, gid: int, sid: str) -> dict:
         or type(gid) is not int or not 0 < gid < 2**31
     ):
         raise ValueError("invalid work-proof binding")
-    return {"owner": owner, "gid": gid, "sid": sid, "v": __version__, "purpose": "game-proof"}
+    return {"owner": owner, "gid": gid, "sid": sid, "v": __build__, "purpose": "game-proof"}
 
 
 def _no_derivation(*_args) -> bytes:
@@ -46,6 +54,7 @@ def _no_derivation(*_args) -> bytes:
 class GameProof:
     def __init__(self, redis: Redis, settings: Settings) -> None:
         self.redis = redis
+        self.algorithm = settings.local_game_proof_algorithm
         self.slots = asyncio.Semaphore(1)
         self.challenge_secret = hmac.digest(
             settings.app_secret_key.encode(), b"local-game-proof/challenge/v1", "sha256",
@@ -54,8 +63,14 @@ class GameProof:
             settings.app_secret_key.encode(), b"local-game-proof/derived-key/v1", "sha256",
         ).hex()
 
+    def binding(self, owner: str, gid: int, sid: str) -> dict:
+        value = _binding(owner, gid, sid)
+        if self.algorithm == "hashwx":
+            value.update(metadata())
+        return value
+
     async def issue(self, owner: str, gid: int, sid: str, expires: float) -> dict:
-        binding = _binding(owner, gid, sid)
+        binding = self.binding(owner, gid, sid)
         if (
             type(expires) not in (int, float) or not 0 < expires < 2**53
             or not math.isfinite(expires)
@@ -70,7 +85,11 @@ class GameProof:
         def cached(raw: str) -> dict:
             record = json.loads(raw)
             challenge = record["challenge"]
-            if challenge["parameters"]["data"] != binding:
+            data = challenge["parameters"]["data"]
+            if (
+                not isinstance(data, dict) or data != binding
+                or any(type(data.get(k)) is not type(v) for k, v in binding.items())
+            ):
                 raise ValueError("work-proof session replaced")
             if challenge["parameters"]["expiresAt"] > expiry:
                 raise ValueError("work-proof expiration changed")
@@ -94,12 +113,26 @@ class GameProof:
             return existing
 
         def generate() -> dict:
-            counter = secrets.randbelow(33)
-            challenge = altcha.create_challenge(
-                "ARGON2ID", COST, memory_cost=MEMORY_KIB, parallelism=1,
-                counter=counter, key_length=KEY_BYTES, expires_at=expiry, data=binding,
-                hmac_secret=self.challenge_secret, hmac_key_secret=self.key_secret,
-            ).to_dict()
+            if self.algorithm == "hashwx":
+                counter = secrets.randbelow(MAX_COUNTER + 1)
+                try:
+                    with HashWXDeriver() as deriver:
+                        challenge = altcha.create_challenge(
+                            ALG_HASHWX, COST, derive_key=deriver.derive,
+                            counter=counter, key_length=KEY_BYTES, expires_at=expiry, data=binding,
+                            hmac_secret=self.challenge_secret, hmac_key_secret=self.key_secret,
+                        ).to_dict()
+                except HashwxUnavailable as error:
+                    raise web.HTTPServiceUnavailable(
+                        text="Фоновая проверка временно недоступна. Повторяем запрос.",
+                    ) from error
+            else:
+                counter = secrets.randbelow(33)
+                challenge = altcha.create_challenge(
+                    "ARGON2ID", COST, memory_cost=MEMORY_KIB, parallelism=1,
+                    counter=counter, key_length=KEY_BYTES, expires_at=expiry, data=binding,
+                    hmac_secret=self.challenge_secret, hmac_key_secret=self.key_secret,
+                ).to_dict()
             return {"challenge": challenge, "counter": counter}
 
         # A cancelled HTTP request cannot stop its already running CPU thread.
@@ -127,7 +160,7 @@ class GameProof:
     async def verify(
         self, challenge: dict, solution: dict, owner: str, gid: int, sid: str, now: float,
     ) -> None:
-        binding = _binding(owner, gid, sid)
+        binding = self.binding(owner, gid, sid)
         if not isinstance(challenge, dict) or set(challenge) != {"parameters", "signature"}:
             raise ValueError("invalid work proof")
         parameters = challenge.get("parameters")

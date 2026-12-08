@@ -18,7 +18,7 @@ from aiohttp import web
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from tg_drop_bot import __version__
+from tg_drop_bot import __build__
 from tg_drop_bot.config import Settings
 from tg_drop_bot.services.frog import validate_init_data
 from tg_drop_bot.services.game_admission import GameAdmission
@@ -98,7 +98,7 @@ def read_ticket(raw: str, owner: str, settings: Settings, now: float) -> dict:
         raise ValueError("invalid binding")
     if (
         claims.get("purpose") != "play"
-        or claims.get("v") != __version__
+        or claims.get("v") != __build__
         or not claims["iat"] <= now < claims["exp"]
     ):
         raise ValueError("expired ticket")
@@ -288,7 +288,7 @@ def register_local_replay(
     async def start_reply(record: dict, now: float) -> dict:
         claims = record["claims"]
         if (
-            claims["v"] != __version__ or now >= record["expires"]
+            claims["v"] != __build__ or now >= record["expires"]
             or record["seq"] != 0 or record["until"] != 0 or record["actions"]
             or any(record.get(k) for k in (
                 "done", "checking_result", "pending_result", "finalizing_result",
@@ -372,7 +372,7 @@ def register_local_replay(
                 "difficulty": difficulty,
                 "iat": math.floor(now),
                 "exp": math.ceil(expiry),
-                "v": __version__,
+                "v": __build__,
                 "free": free,
                 "purpose": "play",
                 "work": settings.local_game_proof_enabled and not free,

@@ -29,7 +29,7 @@ class ProofStore(TransientRedis):
 
 
 @asynccontextmanager
-async def session(monkeypatch, *, free=False):
+async def session(monkeypatch, *, free=False, algorithm="argon2id"):
     clock = [time.time()]
     monkeypatch.setattr(local_replay.time, "time", lambda: clock[0])
     monkeypatch.setattr(local_replay.GameAdmission, "acquire", AsyncMock())
@@ -38,7 +38,8 @@ async def session(monkeypatch, *, free=False):
     callback = AsyncMock(return_value={"registration": "registered"})
     settings = Settings(BOT_TOKEN=TOKEN, APP_SECRET_KEY="local-proof-functional-secret",
                         FREE_GAME_PATH="/test/play", FROG_GAME_PATH="/test/game",
-                        LOCAL_GAME_EXPERIMENT_ENABLED=True, LOCAL_GAME_PROOF_ENABLED=True)
+                        LOCAL_GAME_EXPERIMENT_ENABLED=True, LOCAL_GAME_PROOF_ENABLED=True,
+                        LOCAL_GAME_PROOF_ALGORITHM=algorithm)
     app = web.Application()
     local_replay.register_local_replay(
         app, settings, cast(Redis, store), "/test/game",
@@ -173,8 +174,16 @@ async def test_sealed_finish_retries_after_temporary_replay_worker_failure(monke
         assert attempts == [10, 10] and callback.await_count == 1
 
 
-async def test_free_game_needs_no_work_challenge(monkeypatch):
-    async with session(monkeypatch, free=True) as (post, initial, clock, store, callback):
+@pytest.mark.parametrize("algorithm", ["argon2id", "hashwx"])
+async def test_free_game_needs_no_work_challenge(monkeypatch, algorithm):
+    def unused_native_backend():
+        pytest.fail("Free games must not load a work-proof native backend")
+
+    monkeypatch.setattr(
+        "tg_drop_bot.services.hashwx_proof._load_library", unused_native_backend,
+    )
+    async with session(monkeypatch, free=True, algorithm=algorithm) as values:
+        post, initial, clock, store, callback = values
         assert "proof" not in initial
         clock[0] += 0.4
         result = await (await post("finish", ticket=initial["ticket"], seq=0,

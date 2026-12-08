@@ -42,6 +42,9 @@ class Settings(BaseSettings):
         default=False, alias="LOCAL_GAME_EXPERIMENT_ENABLED",
     )
     local_game_proof_enabled: bool = Field(default=False, alias="LOCAL_GAME_PROOF_ENABLED")
+    local_game_proof_algorithm: Literal["argon2id", "hashwx"] = Field(
+        default="argon2id", alias="LOCAL_GAME_PROOF_ALGORITHM",
+    )
     free_game_path: Literal["/play", "/test/play"] = Field(
         default="/play", alias="FREE_GAME_PATH",
     )
@@ -85,6 +88,8 @@ class Settings(BaseSettings):
         return f"{self.webhook_url.rstrip('/')}{self.webhook_path}"
 
     def validate_runtime(self) -> None:
+        if self.local_game_proof_algorithm == "hashwx" and not self.local_game_proof_enabled:
+            raise RuntimeError("HashWX требует включить LOCAL_GAME_PROOF_ENABLED")
         if self.local_game_proof_enabled and not self.local_game_experiment_enabled:
             raise RuntimeError("Local proof requires the isolated local game experiment")
         if self.local_game_experiment_enabled and (

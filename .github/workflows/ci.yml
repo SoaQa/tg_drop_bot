@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, experiment/local-replay]
+    branches: [main, feature/client-games]
   pull_request:
     branches: [main]
 
@@ -52,6 +52,15 @@ jobs:
         run: uv run mypy src tests
       - name: Apply migrations
         run: uv run alembic upgrade head
+      - name: Build pinned native work-proof library
+        run: |
+          python vendor/hashwx/verify.py
+          gcc --version
+          cmake --version
+          cmake -S vendor/hashwx -B .hashwx-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build .hashwx-build --target hashwx --parallel 2
+          mkdir -p src/tg_drop_bot/native
+          cp -L .hashwx-build/libhashwx.so src/tg_drop_bot/native/libhashwx.so
       - name: Test
         run: uv run pytest
       - name: Install frontend dependencies
@@ -64,9 +73,29 @@ jobs:
           context: .
           push: false
           tags: tg-drop-bot:ci
-      - name: Check packaged game assets
-        run: >-
-          docker run --rm --entrypoint python tg-drop-bot:ci -c
-          "from pathlib import Path;
-          p=Path('/app/src/tg_drop_bot/static/frog/assets');
-          assert all((p/f).stat().st_size>1000 for f in ('app.js','proof-worker.js'))"
+          build-args: APP_BUILD_ID=${{ github.sha }}
+      - name: Check packaged game assets and native ABI
+        run: |
+          docker run --rm --network none --cpus=2 --memory=1536m --entrypoint python tg-drop-bot:ci -c "
+          import ctypes
+          from pathlib import Path
+          assets = Path('/app/src/tg_drop_bot/static/frog/assets')
+          assert all((assets / name).stat().st_size > 1000 for name in ('app.js', 'proof-worker.js', 'hashwx.js', 'hashwx.wasm'))
+          library = ctypes.CDLL('/app/src/tg_drop_bot/native/libhashwx.so')
+          library.hashwx_alloc.argtypes = [ctypes.c_int]
+          library.hashwx_alloc.restype = ctypes.c_void_p
+          library.hashwx_make.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
+          library.hashwx_make.restype = None
+          library.hashwx_exec.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+          library.hashwx_exec.restype = ctypes.c_uint64
+          library.hashwx_free.argtypes = [ctypes.c_void_p]
+          library.hashwx_free.restype = None
+          context = library.hashwx_alloc(0)
+          assert context and context != ctypes.c_void_p(-1).value
+          try:
+              library.hashwx_make(context, (ctypes.c_uint8 * 32)(*range(32)))
+              assert library.hashwx_exec(context, 0) == 0xe92a9e0220544f08
+          finally:
+              library.hashwx_free(context)
+          print('Pinned HashWX interpreted ABI and packaged assets verified')
+          "

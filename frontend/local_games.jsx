@@ -4,6 +4,7 @@ import {drawLocalFrog} from './local_draw.mjs';
 import {drawArena} from './invaders.jsx';
 import {encodeFrame,validateWire} from './local_wire.mjs';
 import {createGameProof} from './game_proof_client.mjs';
+import {queueFrogJump,frogHopAnimating,HOP_ANIMATION_MS} from './local_frog_runtime.mjs';
 
 export function LocalGames(){
  const tg=window.Telegram?.WebApp,free=location.pathname.endsWith('/play/');
@@ -103,8 +104,8 @@ export function LocalGames(){
  }
  function input(jump=false){
   const r=run.current;if(!r||r.game.status!=='playing')return;
-  if(r.game.kind==='frog'&&!jump)return;
-  const tick=r.game.tick+1,value=r.game.kind==='frog'?[tick,'up']:[tick,axis(),fire()];
+  if(r.game.kind==='frog'){if(jump)queueFrogJump(r);return;}
+  const tick=r.game.tick+1,value=[tick,axis(),fire()];
   const last=r.events.at(-1);
   if(last?.[0]===tick)r.events[r.events.length-1]=value;else r.events.push(value);
   r.inputs.set(tick,value);
@@ -190,7 +191,7 @@ export function LocalGames(){
     {kind,difficulty,aliens:Array.from({length:10},(_,i)=>[i,96+i%5*32,49+Math.floor(i/5)*25]),direction:1});
    if(canvas.current){
     if(g.kind==='frog'){
-     const h=hop.current,progress=Math.min(1,Math.max(0,(now-h.at)/140));
+     const h=hop.current,progress=Math.min(1,Math.max(0,(now-h.at)/HOP_ANIMATION_MS));
      drawLocalFrog(canvas.current,g,game?h.from+(h.to-h.from)*progress:g.y);
     }else{
      const active=g.status==='playing',speed=(g.difficulty==='hard'?48:29)+(g.initial-g.aliens.length)*(g.difficulty==='hard'?2.6:1.8);
@@ -200,7 +201,7 @@ export function LocalGames(){
     // Observable client telemetry only; a modified client can forge this flag.
     if(game&&run.current===r)r.rendered=true;
    }
-   if(game?.status==='playing')frame=requestAnimationFrame(draw);
+   if(game?.status==='playing'||frogHopAnimating(game,hop.current,now))frame=requestAnimationFrame(draw);
   }
   const kick=()=>{previous=performance.now();accumulator=0;if(frame===null&&!document.hidden)frame=requestAnimationFrame(draw);};
   wake.current=kick;

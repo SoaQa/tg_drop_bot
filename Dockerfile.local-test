@@ -1,10 +1,28 @@
+FROM python:3.12-slim-bookworm AS hashwx_native
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev cmake make \
+    && rm -rf /var/lib/apt/lists/*
+COPY vendor/hashwx /vendor/hashwx
+RUN python /vendor/hashwx/verify.py \
+    && cmake -S /vendor/hashwx -B /hashwx-native -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /hashwx-native --target hashwx --parallel 2 \
+    && mkdir -p /out \
+    && cp -L /hashwx-native/libhashwx.so /out/libhashwx.so \
+    && (gcc --version; cmake --version; ldd --version) > /out/build-info.txt
+
 FROM node:22-bookworm-slim AS node_runtime
 FROM ghcr.io/soaqa/tg_drop_bot:v0.40.0
+ARG APP_BUILD_ID=""
+ENV APP_BUILD_ID=${APP_BUILD_ID}
+LABEL org.opencontainers.image.revision=${APP_BUILD_ID}
+LABEL org.opencontainers.image.ref.name="feature/client-games"
 COPY --from=ghcr.io/astral-sh/uv:0.6.1 /uv /usr/local/bin/uv
 COPY --from=node_runtime /usr/local/bin/node /usr/local/bin/node
 RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 \
     && rm -rf /var/lib/apt/lists/* && node --version
 COPY src /app/src
 COPY frontend /app/frontend
+COPY vendor/hashwx/manifest.json /app/vendor/hashwx/manifest.json
+COPY --from=hashwx_native /out/libhashwx.so /app/src/tg_drop_bot/native/libhashwx.so
+COPY --from=hashwx_native /out/build-info.txt /app/src/tg_drop_bot/native/build-info.txt
 COPY pyproject.toml uv.lock /app/
 RUN uv sync --frozen --no-dev

@@ -14,3 +14,5 @@ frontend/node_modules
 htmlcov
 dist
 build
+.hashwx-build
+src/tg_drop_bot/native
