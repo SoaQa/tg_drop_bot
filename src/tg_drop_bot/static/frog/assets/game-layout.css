@@ -1,0 +1,52 @@
+*{box-sizing:border-box}
+html,body,#root{width:100%;height:100%;margin:0}
+body{background:#101d25;color:#f0f5ee;font-family:system-ui,sans-serif;overscroll-behavior:none}
+button{border:0;border-radius:8px;font:700 14px system-ui;background:#d0ed95;color:#152d24;min-height:44px;padding:5px 10px;touch-action:manipulation;cursor:pointer}
+button:active{background:#a5d35d}
+button:disabled{opacity:.5}
+button:focus-visible,canvas:focus-visible{outline:2px solid #f6ca72;outline-offset:-3px}
+canvas{display:block;width:100%;height:100%}
+.captcha-picker{height:var(--app-height,100dvh);display:grid;grid-template-rows:auto minmax(0,1fr);max-width:1120px;margin:auto;padding-top:max(0px,env(safe-area-inset-top),var(--tg-content-safe-area-inset-top,0px))}
+.captcha-game-tabs{display:flex;gap:6px;padding:4px 6px 0;min-width:0}
+.captcha-game-tabs button{flex:1;min-width:0;background:#253b45;color:#e4eef1;line-height:1.1}
+.captcha-game-tabs button[aria-pressed=true]{background:#d0ed95;color:#152d24;opacity:1}
+.game-screen{height:var(--app-height,100dvh);width:100%;max-width:1120px;min-height:0;margin:auto;padding:max(6px,env(safe-area-inset-top),var(--tg-content-safe-area-inset-top,0px)) 6px max(6px,env(safe-area-inset-bottom),var(--tg-content-safe-area-inset-bottom,0px));display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto;gap:6px;text-align:center;touch-action:manipulation;user-select:none;overflow:hidden}
+.captcha-picker>.game-screen{height:100%;padding-top:6px}
+.game-toolbar{min-width:0;display:grid;gap:4px}
+.game-title{font-size:20px;line-height:1.15;margin:0}
+.captcha-picker .game-title,.badge,.intro{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.mode{min-height:0;margin:0;font-size:12px;line-height:1.25;color:#d0ed95}
+.mode-buttons{display:flex;align-items:stretch;gap:6px;width:100%}
+.mode-buttons button{flex:1;min-width:0;font-size:13px;line-height:1.15;background:#253b45;color:#bed1d4}
+.mode-buttons button[aria-pressed=true]{background:#d0ed95;color:#152d24}
+.game-arena{min-width:0;min-height:0;width:100%;display:grid;place-items:center;container-type:size}
+.board,.invaders-board{width:min(100%,calc(var(--arena-height,100cqh)*var(--board-ratio)));aspect-ratio:var(--board-ratio);max-height:100%;overflow:hidden;position:relative;border:2px solid #3c5861;border-radius:10px;touch-action:manipulation}
+.board{cursor:pointer}
+.invaders-board{border-color:#49556f;border-radius:8px}
+.game-footer{min-width:0;display:grid;gap:5px;align-content:end}
+.status{min-height:0;margin:0;font-size:12px;line-height:1.3;overflow-wrap:anywhere}
+.status:empty{display:none}
+.start{width:100%;line-height:1.15}
+.tap-hint{display:none}
+.game-meta{display:block;font-size:10px;line-height:1.2;color:#8ea6ac}
+.external{font-size:12px;line-height:1.2;margin:0}
+.game-meta:empty{display:none}
+.invaders-hud{position:absolute;z-index:1;inset:5px 6px auto;display:flex;justify-content:space-between;font-size:11px;line-height:1.3;color:#b6d7d8;font-variant-numeric:tabular-nums;pointer-events:none}
+.game-controls{min-width:0;display:grid;grid-template-columns:1fr 1.15fr 1fr;gap:6px;width:100%}
+.game-controls button{min-width:0;min-height:50px;font-size:21px;touch-action:none;background:#284350;color:#ebf8f9}
+.game-controls button.fire{font-size:14px;background:#89e3c0;color:#152d24}
+.game-controls button:active{background:#efba74;color:#18202a}
+.game-screen.invaders{grid-template-rows:auto minmax(0,1fr) auto auto}
+@media (hover:hover) and (pointer:fine){
+ button{min-height:36px}
+ .game-controls button{min-height:40px}
+ .game-screen{gap:5px}
+}
+/* In a wide/short viewport the controls use a side panel, not the field's height. */
+@media (min-width:900px),(min-width:640px) and (max-height:520px){
+ .game-screen,.game-screen.invaders{grid-template-columns:minmax(0,1fr) clamp(170px,23vw,220px);grid-template-rows:auto minmax(0,1fr) auto;column-gap:10px}
+ .game-toolbar{grid-column:2;grid-row:1}
+ .game-arena{grid-column:1;grid-row:1/-1}
+ .game-controls{grid-column:2;grid-row:2;align-self:end}
+ .game-footer{grid-column:2;grid-row:3}
+}
