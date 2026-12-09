@@ -81,7 +81,7 @@ test('Selecting a raffle mode is local; explicit starts replace the party but re
 
  easy.close();app.runTimer(250);
  const resumed=app.connect();
- assert.deepEqual(resumed.sent,[{action:'hello',initData:'fixture-auth',clientVersion:'fixture'},{action:'resume',giveaway:7}]);
+ assert.deepEqual(resumed.sent,[{action:'hello',initData:'fixture-auth',clientVersion:'fixture',stateProtocol:'delta-v1'},{action:'resume',giveaway:7}]);
  resumed.state('resume',party('easy','playing',{hardAttemptsLeft:3}));
  app.modes()[1].props.onClick();
  assert.equal(app.sockets.length,2);
@@ -190,7 +190,10 @@ test('HTTP fallback uses the selected mode; flag-off raffle and free game keep t
  assert.equal(label(free.modes()[1]),'Сложный');
  assert.equal(free.budget(),'');
  free.modes()[1].props.onClick();
- await free.start().props.onClick();
+ const freeStart=free.start().props.onClick();
+ const freeSocket=free.connect();await freeStart;
+ assert.deepEqual(freeSocket.sent.at(-1),{action:'start',giveaway:0,difficulty:'hard',game:'frog'});
+ freeSocket.state('start',{transport:'http'});await Promise.resolve();
  assert.equal(free.requests[0].data.difficulty,'hard');
- assert.equal(free.sockets.length,0);
+ assert.equal(free.sockets.length,1);
 });

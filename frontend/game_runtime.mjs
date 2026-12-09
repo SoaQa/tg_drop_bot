@@ -31,9 +31,11 @@ export function hopUnapplied(previous,next,direction){
  return direction==='up'&&next.status==='playing'&&next.token===previous.token&&next.seq>previous.seq&&next.y===previous.y;
 }
 
-export function reconcileHop(animation,now,state){
+export function reconcileHop(animation,now,state,pending=false){
  if(!animation)return null;
  if(state.y===animation.target)return {...animation,confirmed:true};
+ // An earlier ACK must not pull back a later manually requested visual hop.
+ if(pending&&state.status==='playing'&&state.y<animation.target)return animation;
  const position=visualRow(animation,now,state.y);
  if(state.status!=='playing'){
   // A collision ends this attempted hop in place. There is no backward move.

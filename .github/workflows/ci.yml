@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/server-responsive]
   pull_request:
     branches: [main]
 
@@ -64,3 +64,6 @@ jobs:
           context: .
           push: false
           tags: tg-drop-bot:ci
+          build-args: |
+            APP_BUILD_ID=${{ github.sha }}
+            APP_SOURCE_BRANCH=${{ github.ref_name }}

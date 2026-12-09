@@ -1,6 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {liveGame} from './live_game.mjs';
 import {ShipPrediction,fleetOffset,MAX_PREDICTION_MS} from './invaders_runtime.mjs';
+import {useGameLayout} from './game_layout.mjs';
 
 const W=320,H=368;
 const sprites=[
@@ -35,6 +36,7 @@ function drawArena(canvas,state,ship,age,muzzle){
 }
 
 export function Invaders({auth,giveaway,registered,onParty,desktop,free=false}){
+ const arena=useGameLayout();
  const [state,setState]=useState(null),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
  const [difficulty,setDifficulty]=useState(registered?'hard':'easy');
  const canvas=useRef(null),transport=useRef(null),last=useRef(null);
@@ -136,19 +138,23 @@ export function Invaders({auth,giveaway,registered,onParty,desktop,free=false}){
   'Участие не засчитано. Проверьте условия и откройте игру из бота.':state?.status==='won'?
   (free?'Победа! Можно сыграть ещё.':state.difficulty==='hard'?'Сложный режим пройден.':'Участие засчитано.'):statusText[state?.status]||'');
  const playable=!busy&&!playing&&!waiting&&(free||(difficulty==='hard'?eligible:!eligible&&state?.status!=='won'));
- return <main className={`invaders ${desktop?'desktop':''}`}>
-  <h1>Space Invaders</h1>
+ return <main className={`game-screen invaders ${desktop?'desktop':''}`}>
+  <div className="game-toolbar">
+  <h1 className="game-title">Space Invaders</h1>
   <div className="mode mode-buttons" role="group" aria-label="Сложность">
    <button aria-pressed={difficulty==='easy'} disabled={(!free&&eligible)||playing||busy||waiting} onClick={()=>setDifficulty('easy')}>{free?'Лёгкий':'Лёгкий: участие'}</button>
    <button aria-pressed={difficulty==='hard'} disabled={(!free&&!eligible)||playing||busy} onClick={()=>setDifficulty('hard')}>{free?'Сложный':'Сложный: вызов'}</button>
   </div>
-  <div className="invaders-hud"><span>Жизни: {state?.lives??3}</span><span>{state?`${Math.ceil(state.secondsLeft)} с`:'80 с'}</span></div>
-  <div className="invaders-arena"><div className="invaders-board">
+  </div>
+  <div className="game-arena invaders-arena" ref={arena}><div className="invaders-board" style={{'--board-ratio':W/H}}>
+   <div className="invaders-hud"><span>Жизни: {state?.lives??3}</span><span>{state?`${Math.ceil(state.secondsLeft)} с`:'80 с'}</span></div>
    <canvas ref={canvas} width={W} height={H} aria-label="Поле космического боя"/>
   </div></div>
-  <div className="invaders-controls">{control('Влево','ArrowLeft','←')}{control('Стрелять','Space','Огонь')}{control('Вправо','ArrowRight','→')}</div>
+  <div className="game-controls invaders-controls">{control('Влево','ArrowLeft','←')}{control('Стрелять','Space','Огонь')}{control('Вправо','ArrowRight','→')}</div>
+  <div className="game-footer">
   <p className="status" role="status">{visibleMessage}</p>
-  {!free&&eligible&&difficulty==='easy'&&!playing?<button className="start" onClick={()=>setDifficulty('hard')}>Выбрать сложный режим</button>:
-   <button className="start" disabled={!playable} onClick={start}>{busy?'Загрузка…':waiting?'Проверяем участие':difficulty==='hard'?'Начать сложную партию':'Начать игру'}</button>}
+  {!playing&&(!free&&eligible&&difficulty==='easy'?<button className="start" onClick={()=>setDifficulty('hard')}>Выбрать сложный режим</button>:
+   <button className="start" disabled={!playable} onClick={start}>{busy?'Загрузка…':waiting?'Проверяем участие':difficulty==='hard'?'Начать сложную партию':'Начать игру'}</button>)}
+  </div>
  </main>;
 }

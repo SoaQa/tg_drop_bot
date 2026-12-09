@@ -91,6 +91,17 @@ test('An acknowledged but unapplied hop is retried as the same intent, not rolle
  assert(!hopUnapplied(previous,{...early,status:'lost'},'up'));
 });
 
+test('An earlier ACK cannot roll a later pending manual hop backward, but a loss remains authoritative',()=>{
+ const animation={from:1,target:3,started:100,duration:140,confirmed:false};
+ const previousAck={y:2,status:'playing'};
+ assert.strictEqual(reconcileHop(animation,250,previousAck,true),animation);
+ assert.equal(previousAck.y,2);assert.equal(previousAck.status,'playing');
+ const complete=reconcileHop(animation,250,{y:3,status:'playing'},true);
+ assert(complete.confirmed);assert.equal(complete.target,3);
+ const loss=reconcileHop(animation,170,{y:2,status:'lost'},true);
+ assert(loss.hold&&loss.confirmed);assert.equal(loss.target,visualRow(animation,170,2));
+});
+
 test('A collision freezes the attempted hop and never animates or snaps backward',()=>{
  const animation={from:2,target:3,started:100,duration:140};
  for(const at of [110,170,240,600]){

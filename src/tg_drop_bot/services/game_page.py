@@ -2,7 +2,7 @@ from html import escape
 
 from aiohttp import web
 
-from tg_drop_bot import __version__
+from tg_drop_bot import __build__
 
 CAPTCHA_POLICY = (
     "Эта игра защищает розыгрыш от автоматического участия. "
@@ -22,7 +22,7 @@ def render_game_page(
     game_selection: bool = False,
     free_game_selection: bool = False,
 ) -> str:
-    metadata = f'<meta name="game-client-version" content="{__version__}">'
+    metadata = f'<meta name="game-client-version" content="{__build__}">'
     if not captcha and free_game_selection:
         metadata += '<meta name="free-game-selection" content="enabled">'
         template = template.replace('<title>Лягушка на дороге</title>', '<title>Мини-игры</title>')
@@ -41,7 +41,7 @@ def render_game_page(
             f'content="{escape(CAPTCHA_POLICY_EN, quote=True)}">'
         )
         notice = f'<p role="note" data-purpose="anti-bot-verification">{CAPTCHA_POLICY}</p>'
-    return template.replace('__GAME_CLIENT_VERSION__', __version__).replace(
+    return template.replace('__GAME_CLIENT_VERSION__', __build__).replace(
         '<!--CAPTCHA_METADATA-->', metadata,
     ).replace(
         '<!--CAPTCHA_NOTICE-->', notice,
@@ -50,7 +50,7 @@ def render_game_page(
 
 def require_current_game_client(data: dict) -> None:
     # Old open WebViews must not render one car while the server checks two.
-    if data.get('clientVersion') != __version__:
+    if data.get('clientVersion') != __build__:
         raise web.HTTPConflict(
             text="Игра обновилась. Закройте и заново откройте её из бота.",
         )
