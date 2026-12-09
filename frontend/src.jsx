@@ -4,6 +4,7 @@ import {drawWind} from './wind.mjs';
 import {drawBeacon} from './beacon.mjs';
 import {drawLaser} from './lasers.mjs';
 import {liveGame} from './live_game.mjs';
+import {PulseInputQueue} from './input_queue.mjs';
 import {Invaders} from './invaders.jsx';
 import {clockElapsed,syncClock,collisionHint,HOP_COOLDOWN_MS,HOP_ANIMATION_MS,visualRow,hopUnapplied,reconcileHop,vehiclePosition,vehicleStyle} from './game_runtime.mjs';
 
@@ -41,10 +42,11 @@ function App({fromPicker=false,registered=false,onParty}={}){
  const starting=useRef(false),afterMove=useRef(null);
  const animation=useRef(null),optimisticHop=useRef(false),inFlight=useRef(null),wakeDraw=useRef(()=>{});
  const retryHop=useRef(false);
- const lastUpSent=useRef(-Infinity),lastTap=useRef(-Infinity),lastSent=useRef(0),lastHint=useRef(0);
+ const lastUpSent=useRef(-Infinity),lastSent=useRef(0),lastHint=useRef(0);
  const mounted=useRef(true),activeAbort=useRef(null),lifetime=useRef(new AbortController());
  const cooldownTimer=useRef(null),needsSync=useRef(false),rtt=useRef(0);
  const live=useRef(null);
+ const pulseInput=useRef(new PulseInputQueue(HOP_COOLDOWN_MS));
  const trafficClock=useRef({elapsed:0,local:performance.now(),correction:0});
  const gid=params.get('giveaway');
  function waitUntilVisible(){
@@ -87,9 +89,9 @@ function App({fromPicker=false,registered=false,onParty}={}){
    raffleSelection&&state.checkpointReached?'Попадание! Следующая попытка начнётся с островка.':'Попадание! Попробуйте ещё.');
   if(state.status==='expired')setMessage('Время игры истекло. Начните ещё раз.');
  }
- function reconcile(state){
+ function reconcile(state,unconfirmed=0){
   if(!animation.current)return;
-  animation.current=reconcileHop(animation.current,performance.now(),state);
+  animation.current=reconcileHop(animation.current,performance.now(),state,!!unconfirmed||pulseInput.current.queued);
   optimisticHop.current=false;
  }
  function accept(state,latency,action,unconfirmed=0){
@@ -99,7 +101,7 @@ function App({fromPicker=false,registered=false,onParty}={}){
   trafficClock.current=old&&old.started===state.started?syncClock(trafficClock.current,target,now):{elapsed:target,local:now,correction:0};
   current.current=state;
   if(action==='move'||action==='up'||state.status!=='playing'){
-   if(!unconfirmed||state.status!=='playing')reconcile(state);
+   reconcile(state,unconfirmed);
   }
   if(raffleSelection){
    const previous=raffleProgress.current;
@@ -147,28 +149,30 @@ function App({fromPicker=false,registered=false,onParty}={}){
    if(pending.current)await new Promise(resolve=>{afterMove.current=resolve;});
    if(!mounted.current||(raffleSelection&&!canStartRaffleMode(mode,current.current,raffleProgress.current)))return;
    pending.current=true;inFlight.current='start';
-   queuedTap.current=false;retryHop.current=false;animation.current=null;optimisticHop.current=false;needsSync.current=false;lastUpSent.current=-Infinity;lastTap.current=-Infinity;
+   queuedTap.current=false;retryHop.current=false;pulseInput.current.clear();animation.current=null;optimisticHop.current=false;needsSync.current=false;lastUpSent.current=-Infinity;
    live.current?.close();live.current=null;
    if(raffleSelection){
     current.current=null;setGame(null);setMessage('Запускаем партию...');wakeDraw.current();
    }
-   if(liveEnabled&&!freeMode){
+   if(liveEnabled||freeMode){
     const url=new URL('live',location.href);url.protocol=url.protocol==='https:'?'wss:':'ws:';
     const transport=liveGame({
-     url,authentication:{initData:tg?.initData||'',clientVersion},giveaway:Number(gid),difficulty:mode,gameType:fromPicker?'frog':undefined,
+     url,authentication:{initData:tg?.initData||'',clientVersion},giveaway:freeMode?0:Number(gid),difficulty:mode,gameType:fromPicker||freeMode?'frog':undefined,
      onState(state,latency,action,unconfirmed){
       if(!mounted.current||live.current!==transport)return;
-      if(action==='resume'){animation.current=null;optimisticHop.current=false;}
+      if(action==='resume'){pulseInput.current.clear();animation.current=null;optimisticHop.current=false;}
       accept(state,latency,action,unconfirmed);
       showState(state);if(starting.current)finishStart();
+      if(state.status==='playing')flushHop();else pulseInput.current.clear();
      },
      onInterrupted(){
       if(!mounted.current||live.current!==transport)return;
-      animation.current=null;optimisticHop.current=false;
+      pulseInput.current.clear();clearTimeout(cooldownTimer.current);cooldownTimer.current=null;animation.current=null;optimisticHop.current=false;
       setMessage('Связь прервалась. Переподключаемся...');
      },
      onError(error){
       if(!mounted.current||live.current!==transport)return;
+      pulseInput.current.clear();
       live.current=null;
       if(current.current)accept({...current.current,status:'error'},0,'error');
       else onParty?.({status:'error'});
@@ -199,19 +203,25 @@ function App({fromPicker=false,registered=false,onParty}={}){
   optimisticHop.current=true;wakeDraw.current();
  }
  function jump(){
-  const state=current.current,now=performance.now();if(!state||state.status!=='playing'||starting.current||document.hidden||now-lastTap.current<HOP_COOLDOWN_MS)return;
+  const state=current.current;if(!state||state.status!=='playing'||starting.current||document.hidden)return;
   if(live.current){
-   const pendingHops=live.current.jump();
-   if(pendingHops===null)return;
-   lastTap.current=now;
-   animation.current={from:visualRow(animation.current,now,state.y),target:Math.min(state.rows-1,state.y+pendingHops),started:now,duration:HOP_ANIMATION_MS,confirmed:false};
-   wakeDraw.current();
+   pulseInput.current.offer({});flushHop();
    return;
   }
-  lastTap.current=now;
   if(!queuedTap.current)queuedTap.current=true;
   if(inFlight.current!=='up')previewHop();
   pump();
+ }
+ function flushHop(){
+  const state=current.current;
+  if(!live.current||state?.status!=='playing'||starting.current||document.hidden)return;
+  const now=performance.now(),pendingHops=pulseInput.current.flush(now,()=>live.current.jump());
+  if(pendingHops!==null){
+   animation.current={from:visualRow(animation.current,now,state.y),target:Math.min(state.rows-1,state.y+pendingHops),started:now,duration:HOP_ANIMATION_MS,confirmed:false};
+   wakeDraw.current();
+  }
+  const delay=pulseInput.current.delay(now);
+  if(delay>0&&cooldownTimer.current===null)cooldownTimer.current=setTimeout(()=>{cooldownTimer.current=null;flushHop();},Math.ceil(delay));
  }
  function pump(background=false){
   if(starting.current)return;
@@ -249,11 +259,11 @@ function App({fromPicker=false,registered=false,onParty}={}){
   mounted.current=true;
   const timer=setInterval(()=>pump(true),1000);
   const tap=event=>{if(!event.target.closest('button,a,label,input'))jump();};
-  const key=event=>{if((event.code==='Space'||event.code==='Enter')&&!event.target.closest('button,a,label,input')){event.preventDefault();jump();}};
+  const key=event=>{if((event.code==='Space'||event.code==='Enter')&&!event.target.closest('button,a,label,input')){event.preventDefault();if(!event.repeat)jump();}};
   document.addEventListener('pointerdown',tap);document.addEventListener('keydown',key);
   const resize=()=>{document.documentElement.style.setProperty('--app-height',`${Math.min(window.innerHeight,tg?.viewportStableHeight||window.innerHeight)}px`);wakeDraw.current();};
   const visibility=()=>{
-   if(document.hidden){queuedTap.current=false;needsSync.current=true;if(!live.current&&inFlight.current!=='up'&&!retryHop.current){animation.current=null;optimisticHop.current=false;}}
+   if(document.hidden){queuedTap.current=false;pulseInput.current.clear();needsSync.current=true;if(!live.current&&inFlight.current!=='up'&&!retryHop.current){animation.current=null;optimisticHop.current=false;}}
    else{wakeDraw.current();pump();}
   };
   resize();window.addEventListener('resize',resize);document.addEventListener('visibilitychange',visibility);tg?.onEvent?.('viewportChanged',resize);

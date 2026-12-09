@@ -18,6 +18,7 @@ from tg_drop_bot.config import Settings
 from tg_drop_bot.services.frog import validate_init_data
 from tg_drop_bot.services.game_page import require_current_game_client
 from tg_drop_bot.services.game_runtime import MAX_GAME_BODY, quota
+from tg_drop_bot.services.game_wire import STATE_PROTOCOL, StateFrames
 
 MAX_CONNECTIONS = 256
 MAX_ACTION_BYTES = 1024
@@ -92,6 +93,14 @@ def register_frog_socket(
                 return socket
             await socket.send_json({"type": "ready"})
             uid = user["id"]
+            owner = (
+                hmac.new(
+                    settings.app_secret_key.encode(), str(uid).encode(), hashlib.sha256,
+                ).hexdigest()
+                if free_game else str(uid)
+            )
+            namespace = "freefrog" if free_game else "frog"
+            snapshots = StateFrames(delta=hello.get("stateProtocol") == STATE_PROTOCOL)
             connection = secrets.token_urlsafe(24)
             expires = time.monotonic() + 600
             bound = False
@@ -120,16 +129,6 @@ def register_frog_socket(
                             raise ValueError("invalid move")
                     elif action != "sync" or not bound:
                         raise ValueError("invalid action")
-                    owner = (
-                        hmac.new(
-                            settings.app_secret_key.encode(),
-                            str(uid).encode(),
-                            hashlib.sha256,
-                        ).hexdigest()
-                        if free_game
-                        else str(uid)
-                    )
-                    namespace = "freefrog" if free_game else "frog"
                     await quota(
                         redis, f"{namespace}:rate:{owner}:{int(time.time()) // 10}", 100, 20
                     )
@@ -138,7 +137,7 @@ def register_frog_socket(
                     ):
                         state = await command(action, data, user, connection=connection)
                     bound = True
-                    await socket.send_json({"type": "state", "action": action, "state": state})
+                    await socket.send_str(snapshots.encode(action, state))
                 except (ValueError, KeyError, TypeError):
                     await socket.close(code=1008)
                     break

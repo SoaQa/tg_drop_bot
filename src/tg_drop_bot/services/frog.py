@@ -14,11 +14,11 @@ TRACK_LENGTH = 9.0
 RELAXED_TRACK_LENGTH = 9.82
 CAR_RADIUS = 0.88
 MOWER_RADIUS = 0.65
-HOP_COOLDOWN = 0.28
+HOP_COOLDOWN = 0.20
 FALLBACK_PHASES = {
     (1, 2): [4, 3.07, 1.82, 6.12],
-    (1, 3): [4, 7.89, 4.96, 6.63, 6.24],
-    (2, 1): [4, 5.4, 1.58, 4.48],
+    (1, 3): [4.24, 7.71, 4.48, 6.55, 6.46],
+    (2, 1): [4.5, 5.15, 1.45, 3.93],
     (2, 2): [4, 0.95, 6.06, 5.98, 1.66],
     (2, 3): [4, 4.05, 0.05, 3.85, 1.11, 3.8],
     (3, 1): [4, 7.87, 7.45, 2.06, 0.33],
@@ -51,7 +51,7 @@ def _rush_band_blocked(
     return covered >= cycle
 
 
-def blocks_blind_rushes(lanes: list[dict], *, minimum_hop: float = 0.28) -> bool:
+def blocks_blind_rushes(lanes: list[dict], *, minimum_hop: float = HOP_COOLDOWN) -> bool:
     crossings = []
     longest_gap = math.inf
     for lane in lanes:
@@ -184,7 +184,7 @@ def _easy_game(
         }
         layout = slowed if relaxed else game
         if (
-            blocks_blind_rushes(layout["lanes"], minimum_hop=HOP_COOLDOWN if relaxed else 0.21)
+            blocks_blind_rushes(slowed["lanes"], minimum_hop=HOP_COOLDOWN)
             and has_timed_route(layout)
             and (relaxed or hard_layout or has_timed_route(slowed))
             and (not from_checkpoint or has_timed_route(layout, start_row=middle))

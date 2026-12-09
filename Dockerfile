@@ -4,6 +4,7 @@ COPY frontend/package*.json ./
 RUN npm ci
 COPY frontend/src.jsx frontend/wind.mjs frontend/beacon.mjs frontend/lasers.mjs frontend/game_runtime.mjs ./
 COPY frontend/live_game.mjs frontend/invaders.jsx frontend/invaders_runtime.mjs ./
+COPY frontend/input_queue.mjs ./
 RUN npm run build
 
 FROM ghcr.io/astral-sh/uv:0.6.1-python3.12-bookworm AS builder
@@ -22,6 +23,10 @@ RUN uv sync --frozen --no-dev
 FROM python:3.12-slim
 
 WORKDIR /app
+ARG APP_BUILD_ID=""
+ENV APP_BUILD_ID=${APP_BUILD_ID}
+LABEL org.opencontainers.image.revision=${APP_BUILD_ID}
+LABEL org.opencontainers.image.ref.name="feature/server-responsive"
 ENV PATH="/app/.venv/bin:$PATH"
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1

@@ -28,7 +28,7 @@ from tg_drop_bot.db.models import (
 )
 from tg_drop_bot.services.captcha import captcha_response_ms
 from tg_drop_bot.services.dates import utc_now
-from tg_drop_bot.services.frog import advance, public_game, validate_init_data
+from tg_drop_bot.services.frog import advance, validate_init_data
 from tg_drop_bot.services.frog_socket import register_frog_socket
 from tg_drop_bot.services.game_page import render_game_page, require_current_game_client
 from tg_drop_bot.services.game_runtime import (
@@ -51,12 +51,10 @@ from tg_drop_bot.services.hard_game import (
     record_hard_completion,
 )
 from tg_drop_bot.services.invaders import (
-    advance_invaders,
     new_invaders,
-    public_invaders,
-    read_intent,
 )
 from tg_drop_bot.services.participation_queue import accepts_new_requests, lock_giveaway_intake
+from tg_drop_bot.services.server_games import apply_live_move, game_adapter, sync_live_game
 
 
 def game_keyboard(
@@ -158,12 +156,7 @@ def register_game_routes(
 
     def snapshot(game: dict, token: str) -> dict:
         now = time.time()
-        if game.get("game") == "invaders":
-            public = public_invaders(game, now)
-        else:
-            public = public_game(game, now)
-            if choose_game:
-                public["game"] = "frog"
+        public = game_adapter(game).snapshot(game, now)
         if choose_mode:
             public["hardAttemptsLeft"] = game.get("hard_attempts_left", HARD_ATTEMPT_LIMIT)
             if game.get("ranking_only"):
@@ -404,16 +397,7 @@ def register_game_routes(
             )
 
     def live_clock(game: dict) -> None:
-        now = time.time()
-        if game.get("game") == "invaders":
-            advance_invaders(game, now)
-            return
-        if now >= game["flow_expires_at"] and game["status"] == "playing":
-            game["status"] = "expired"
-        else:
-            seq = game["seq"]
-            advance(game, "wait", seq, now)
-            game["seq"] = seq
+        sync_live_game(game, time.time())
 
     async def locked(
         action: str, data: dict, user: dict, *, connection: str | None = None,
@@ -562,9 +546,7 @@ def register_game_routes(
                     and (action == "resume" or previous["status"] == "playing")
                 ):
                     if previous["status"] == "playing":
-                        live_clock(previous)
-                        if previous.get("game") == "invaders":
-                            previous.update(axis=0, fire=False, input_until=previous["tick"])
+                        sync_live_game(previous, time.time(), neutralize_controls=True)
                     if previous["status"] == "playing":
                         async with sessions() as session:
                             ranking_only = bool(previous.get("ranking_only"))
@@ -729,7 +711,11 @@ def register_game_routes(
             token = await redis.get(f"frog:current:{uid}") if live else data["token"]
             if not isinstance(token, str) or len(token) > 100:
                 raise ValueError("invalid token")
-            current, raw = await redis.mget(f"frog:current:{uid}", f"frog:session:{token}")
+            if live:
+                # The shared owner lock already protects this server-loaded pointer.
+                current, raw = token, await redis.get(f"frog:session:{token}")
+            else:
+                current, raw = await redis.mget(f"frog:current:{uid}", f"frog:session:{token}")
             if token != current or raw is None:
                 raise ValueError("expired or replaced session")
             game = json.loads(raw)
@@ -742,14 +728,8 @@ def register_game_routes(
             elif game["status"] == "playing":
                 if action == "sync":
                     live_clock(game)
-                elif data["seq"] == game["seq"] and game.get("game") == "invaders":
-                    advance_invaders(game, time.time(), intent=read_intent(data))
-                    game["seq"] += 1
-                elif data["seq"] == game["seq"]:
-                    game = await execute_command(
-                        game, {"seq": data["seq"], "direction": "up", "nonce": game["nonce"]},
-                        deadline=game["flow_expires_at"],
-                    )
+                else:
+                    game = await apply_live_move(game, data)
         else:
             raise web.HTTPNotFound()
         if live:
