@@ -233,8 +233,8 @@ async def test_network_jitter_queues_an_early_hop_instead_of_dropping_it(monkeyp
     first = {"nonce": game["nonce"], "seq": 0, "direction": "up"}
     await game_runtime.execute_command(game, first, record_moves=record_moves)
     assert game["y"] == 1 and not sleeps
-    # Sent 300 ms apart, but the first packet took 100 ms longer to arrive.
-    clock[0] += 0.2
+    # Sent 200 ms apart, but the first packet took 80 ms longer to arrive.
+    clock[0] += game_runtime.HOP_COOLDOWN - 0.08
     second = {"nonce": game["nonce"], "seq": 1, "direction": "up"}
     await game_runtime.execute_command(game, second, record_moves=record_moves)
     assert game["y"] == 2 and game["seq"] == 2
@@ -247,7 +247,7 @@ async def test_network_jitter_queues_an_early_hop_instead_of_dropping_it(monkeyp
     assert len(sleeps) == 1 and game["checked"] == original_time
 
 
-@pytest.mark.parametrize("gap", [0, 0.279, 0.28, 0.3])
+@pytest.mark.parametrize("gap", [0, 0.199, 0.20, 0.28])
 async def test_hop_handles_immediate_and_exact_cooldown_boundary_arrivals(monkeypatch, gap):
     game, clock, sleeps = timed_hop_fixture(monkeypatch)
     await game_runtime.execute_command(game, {"nonce": "first", "seq": 0, "direction": "up"})

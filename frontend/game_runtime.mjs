@@ -1,6 +1,6 @@
 import {laserState} from './lasers.mjs';
 
-export const HOP_COOLDOWN_MS=280;
+export const HOP_COOLDOWN_MS=200;
 export const HOP_ANIMATION_MS=140;
 
 const CIVILIAN_CARS=['#e69a35','#bd62d8','#42b684','#e26861'].map(body=>({body,stripe:null,marking:null,beacon:false}));

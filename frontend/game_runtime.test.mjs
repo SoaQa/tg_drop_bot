@@ -70,7 +70,7 @@ test('RTT clock corrections never move the traffic clock backward',()=>{
 
 test('Confirmed hop keeps its forward animation without changing authoritative game data',()=>{
  const state={y:2};const animation={from:2,target:3,started:100,duration:140};
- assert.equal(HOP_COOLDOWN_MS,280);
+ assert.equal(HOP_COOLDOWN_MS,200);
  assert.equal(visualRow(animation,100,state.y),2);
  assert(visualRow(animation,170,state.y)>2&&visualRow(animation,170,state.y)<3);
  assert.equal(visualRow(animation,240,state.y),3);

@@ -11,6 +11,7 @@ from tg_drop_bot import __version__
 from tg_drop_bot.bot.free_game import open_free_game
 from tg_drop_bot.config import Settings
 from tg_drop_bot.services import free_game_web
+from tg_drop_bot.services.frog import HOP_COOLDOWN
 
 
 class TransientRedis(MemoryRedis):
@@ -233,7 +234,7 @@ async def test_two_fast_http_hops_both_execute_without_reducing_the_server_coold
             state = await response.json()
             assert state["y"] == row and state["status"] == "playing"
             times.append(json.loads(store.data[key])["last_move"])
-        assert times[1] - times[0] >= 0.28
+        assert times[1] - times[0] >= HOP_COOLDOWN
         # Lost response retry: a third HTTP request is still only the second hop.
         response = await client.post("/play/api/move", json=request)
         assert response.status == 200
