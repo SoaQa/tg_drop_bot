@@ -12,6 +12,81 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+async def test_partner_subscriptions_persist_and_freeze_after_publication() -> None:
+    from tg_drop_bot.db.models import Giveaway
+    from tg_drop_bot.services.partner_channels import remove_partner_chat, save_partner_chat
+
+    engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions() as session:
+            channel = KnownChannel(telegram_chat_id=-100551122, title="Основной")
+            giveaway = Giveaway(creator_user_id=1, channel=channel)
+            session.add(giveaway)
+            await session.flush()
+            assert giveaway.required_chats == []
+            target = {"chat_id": -100667788, "title": "Партнёр", "username": "soaq2",
+                      "type": "channel", "url": "https://t.me/soaq2"}
+            await save_partner_chat(session, giveaway, target)
+            await session.flush()
+            await session.refresh(giveaway, attribute_names=["required_chats"])
+            assert giveaway.required_chats == [target]
+            # Adding a required channel must not add another publication destination.
+            result = await session.execute(select(KnownChannel).where(
+                KnownChannel.telegram_chat_id == target["chat_id"]))
+            assert result.scalar_one_or_none() is None
+            giveaway.status = "published"
+            await session.flush()
+            with pytest.raises(ValueError, match="черновике"):
+                await remove_partner_chat(session, giveaway, -100667788)
+            await session.rollback()
+    finally:
+        await engine.dispose()
+
+
+async def test_failed_partner_draw_rolls_back_partial_exclusions(monkeypatch) -> None:
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+
+    from tg_drop_bot.db.models import Giveaway, Participant, Winner
+    from tg_drop_bot.services import giveaways
+    from tg_drop_bot.services.conditions import ConditionCheck, SubscriptionChecksUnavailable
+    from tg_drop_bot.services.dates import utc_now
+
+    engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions() as session:
+            giveaway = Giveaway(
+                creator_user_id=1, status="finished", results_state="pending", winners_count=1,
+                published_at=utc_now() - timedelta(days=1), finished_at=utc_now(),
+                required_chats=[{"chat_id": -100667788, "title": "Партнёр"}],
+                channel=KnownChannel(telegram_chat_id=-100551123, title="Основной"),
+            )
+            session.add(giveaway)
+            await session.flush()
+            people = [Participant(giveaway_id=giveaway.id, user_id=i,
+                                  joined_at=utc_now() - timedelta(hours=1)) for i in [51, 52]]
+            session.add_all(people)
+            await session.flush()
+            # Savepoint isolates the failed attempt without persisting test fixtures.
+            transaction = await session.begin_nested()
+            monkeypatch.setattr(giveaways, "check_participant_conditions", AsyncMock(side_effect=[
+                ConditionCheck(False, "left"), ConditionCheck(False, "check_failed"),
+                ConditionCheck(False, "check_failed"),
+            ]))
+            with pytest.raises(SubscriptionChecksUnavailable):
+                await giveaways.draw_and_record_winners(session, AsyncMock(), giveaway)
+            await transaction.rollback()
+            await session.refresh(people[0])
+            assert people[0].draw_excluded is False
+            result = await session.execute(select(Winner).where(Winner.giveaway_id == giveaway.id))
+            assert result.scalars().all() == []
+            await session.rollback()
+    finally:
+        await engine.dispose()
+
+
 async def test_giveaway_description_entities_survive_database_roundtrip() -> None:
     from aiogram.types import MessageEntity
 

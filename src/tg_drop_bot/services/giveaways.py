@@ -18,7 +18,11 @@ from sqlalchemy.orm import selectinload
 from tg_drop_bot.bot.keyboards import participation_keyboard
 from tg_drop_bot.config import Settings
 from tg_drop_bot.db.models import AuditLog, Giveaway, KnownChannel, Participant, Winner
-from tg_drop_bot.services.conditions import ConditionCheck, check_participant_conditions
+from tg_drop_bot.services.conditions import (
+    ConditionCheck,
+    SubscriptionChecksUnavailable,
+    check_participant_conditions,
+)
 from tg_drop_bot.services.dates import utc_now
 from tg_drop_bot.services.membership import (
     FAST_CAPTCHA_WEIGHT_REASONS,
@@ -32,6 +36,7 @@ from tg_drop_bot.services.participation_queue import (
     giveaway_has_pending_intake,
     lock_giveaway_intake,
 )
+from tg_drop_bot.services.partner_channels import required_partners
 from tg_drop_bot.services.post_formatting import telegram_text_length
 from tg_drop_bot.services.rendering import (
     channel_post_link,
@@ -73,6 +78,7 @@ class FinishResult:
     finished: bool
     winners: list[Participant] = field(default_factory=list)
     draining: bool = False
+    waiting_subscriptions: bool = False
 
 
 async def add_audit(
@@ -302,6 +308,19 @@ async def publish_giveaway(
     await ensure_channel_loaded(session, giveaway)
     if giveaway.channel is None:
         raise RuntimeError("Giveaway channel is not selected")
+    # Serialize publication against changes to the immutable subscription list.
+    await session.refresh(giveaway, attribute_names=["required_chats"], with_for_update=True)
+    for target in required_partners(giveaway):
+        try:
+            member = await bot.get_chat_member(target["chat_id"], bot.id)
+        except TelegramAPIError as error:
+            raise PublishGiveawayError(
+                f"Не удалось проверить права бота в «{target['title']}»."
+            ) from error
+        if member.status not in {"administrator", "creator"}:
+            raise PublishGiveawayError(
+                f"Бот должен оставаться администратором в «{target['title']}»."
+            )
     missing = validate_draft(giveaway)
     if missing:
         raise RuntimeError("Draft is incomplete: " + ", ".join(missing))
@@ -722,7 +741,21 @@ async def finish_giveaway(
     await session.commit()
 
     await announce_results_preparing(session, bot, giveaway)
-    winners = await draw_and_record_winners(session, bot, giveaway)
+    giveaway_id, creator_id = giveaway.id, giveaway.creator_user_id
+    try:
+        winners = await draw_and_record_winners(session, bot, giveaway)
+    except SubscriptionChecksUnavailable:
+        await session.rollback()
+        try:
+            await bot.send_message(
+                creator_id,
+                f"Розыгрыш #{giveaway_id}: Telegram временно не даёт проверить все подписки. "
+                "Итоги отложены, бот повторит проверку автоматически. "
+                "Убедитесь, что бот остаётся администратором во всех обязательных каналах.",
+            )
+        except TelegramAPIError:
+            logger.warning("Could not notify creator of subscription outage: %s", giveaway_id)
+        return FinishResult(finished=False, waiting_subscriptions=True)
     await publish_giveaway_results(session, bot, settings, giveaway, winners)
     return FinishResult(finished=True, winners=winners)
 
@@ -798,13 +831,19 @@ async def draw_and_record_winners(
         if condition_check.ok:
             valid_participants.append(participant)
         elif condition_check.membership_status == "check_failed":
+            if required_partners(giveaway):
+                raise SubscriptionChecksUnavailable(
+                    "Проверка обязательных подписок временно недоступна. Итоги отложены."
+                )
             # Telegram недоступен: не выкидываем участника из розыгрыша,
             # подписку он уже подтверждал при регистрации.
             check_failures += 1
             valid_participants.append(participant)
         else:
             participant.draw_excluded = True
-            participant.exclusion_reason = "Не выполнено условие подписки на канал"
+            participant.exclusion_reason = (
+                condition_check.user_message or "Не выполнено условие подписки на канал"
+            )
 
     selected = pick_winners(valid_participants, giveaway.winners_count or 0)
 
@@ -1031,7 +1070,11 @@ async def resume_unfinished_results(
         .order_by(Giveaway.finished_at.asc())
     )
     resumed: list[int] = []
-    for giveaway in result.scalars().all():
+    pending_ids = [giveaway.id for giveaway in result.scalars().all()]
+    for giveaway_id in pending_ids:
+        giveaway = await get_giveaway(session, giveaway_id)
+        if giveaway is None:
+            continue
         try:
             if giveaway.results_state == RESULTS_STATE_PENDING:
                 selected = await draw_and_record_winners(session, bot, giveaway)
@@ -1046,11 +1089,15 @@ async def resume_unfinished_results(
                 notify_creator_on_failure=False,
             )
             resumed.append(giveaway.id)
+        except SubscriptionChecksUnavailable:
+            await session.rollback()
+            logger.warning("Required subscriptions unavailable; retry draw later: %s", giveaway_id)
         except Exception:
             logger.exception(
                 "Failed to resume giveaway results",
-                extra={"giveaway_id": giveaway.id},
+                extra={"giveaway_id": giveaway_id},
             )
+            await session.rollback()
     return resumed
 
 

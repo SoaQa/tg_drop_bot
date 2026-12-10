@@ -31,4 +31,7 @@ async def is_channel_member(bot: Bot, channel_chat_id: int, user_id: int) -> tup
         )
         return False, "check_failed"
     status = chat_member_status_value(member.status)
-    return status in VALID_MEMBER_STATUSES, status
+    subscribed = status in VALID_MEMBER_STATUSES or (
+        status == ChatMemberStatus.RESTRICTED.value and bool(getattr(member, "is_member", False))
+    )
+    return subscribed, status

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feature/server-responsive]
+    branches: [main, feature/server-responsive, feature/partner-subscriptions]
   pull_request:
     branches: [main]
 

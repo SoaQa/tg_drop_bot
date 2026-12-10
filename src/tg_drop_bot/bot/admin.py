@@ -26,6 +26,7 @@ from tg_drop_bot.bot.keyboards import (
     giveaway_list_keyboard,
     parse_callback_int,
 )
+from tg_drop_bot.bot.partner_channels import router as partner_channels_router
 from tg_drop_bot.bot.states import DraftStates, EditStates
 from tg_drop_bot.config import Settings
 from tg_drop_bot.db.models import Giveaway, KnownChannel
@@ -63,6 +64,7 @@ from tg_drop_bot.services.rendering import (
 router = Router(name="admin")
 
 router.include_router(exclusions_router)
+router.include_router(partner_channels_router)
 
 
 def parse_edit_callback_data(data: str | None) -> tuple[str, int] | None:
@@ -100,7 +102,7 @@ async def create_giveaway(
     draft = await create_draft(session, message.from_user.id)
     await session.commit()
     await state.set_state(DraftStates.choosing_channel)
-    await state.update_data(giveaway_id=draft.id)
+    await state.update_data(giveaway_id=draft.id, partner_return="draft", pending_partner=None)
     await message.answer("Выберите канал для розыгрыша.", reply_markup=channels_keyboard(channels))
 
 
@@ -186,17 +188,21 @@ async def draft_terms_text(message: Message) -> None:
     F.data == f"draft:condition:{CHANNEL_SUBSCRIPTION_CONDITION}",
 )
 async def draft_condition_selected(
-    callback: CallbackQuery, state: FSMContext, session: AsyncSession
+    callback: CallbackQuery, state: FSMContext, session: AsyncSession, settings: Settings
 ) -> None:
     data = await state.get_data()
     giveaway = await get_giveaway(session, data["giveaway_id"])
-    if giveaway is None:
-        await callback.answer("Черновик не найден.", show_alert=True)
+    if giveaway is None or giveaway.status != "draft" or not can_manage_giveaway(
+        callback.from_user.id, giveaway, settings
+    ):
+        await callback.answer("Нет доступа или черновик уже опубликован.", show_alert=True)
         return
     giveaway.terms_text = condition_label(CHANNEL_SUBSCRIPTION_CONDITION)
     await session.commit()
-    await state.set_state(DraftStates.winners_count)
-    await callback.message.answer("Сколько победителей выбрать?")
+    await callback.message.answer(
+        "Подписка на основной канал обязательна. Можно добавить канал партнёра "
+        "или нажать «Продолжить».", reply_markup=draft_conditions_keyboard()
+    )
     await callback.answer()
 
 
@@ -569,6 +575,11 @@ async def edit_field_start(
             "Розыгрыш уже завершен, редактирование недоступно.", show_alert=True
         )
         return
+    if field == "terms" and giveaway.status != "draft":
+        await callback.answer(
+            "После публикации список обязательных подписок изменить нельзя.", show_alert=True
+        )
+        return
     await state.update_data(giveaway_id=giveaway.id)
     prompts = {
         "title": ("Введите новое название розыгрыша.", EditStates.title),
@@ -627,15 +638,9 @@ async def edit_terms_selected(
     if not isinstance(callback.message, Message):
         await callback.answer("Сообщение не найдено.", show_alert=True)
         return
-    await update_text_field(
-        callback.message,
-        state,
-        session,
-        settings,
-        bot,
-        "terms_text",
-        condition_label(CHANNEL_SUBSCRIPTION_CONDITION),
-        actor_user_id=callback.from_user.id,
+    await callback.message.answer(
+        "Подписка на основной канал обязательна. Можно добавить канал партнёра "
+        "или нажать «Продолжить».", reply_markup=draft_conditions_keyboard()
     )
     await callback.answer()
 
@@ -964,6 +969,12 @@ async def finish_confirm(
         actor_user_id=callback.from_user.id,
         manual=True,
     )
+    if result.waiting_subscriptions:
+        await callback.answer(
+            "Telegram временно не даёт проверить подписки. Итоги отложены, проверим снова.",
+            show_alert=True,
+        )
+        return
     if result.draining:
         await callback.answer(
             "Приём закрыт. Сначала проверим все принятые заявки.", show_alert=True

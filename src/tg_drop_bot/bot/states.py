@@ -6,6 +6,8 @@ class DraftStates(StatesGroup):
     title = State()
     post_text = State()
     terms_text = State()
+    partner_channels = State()
+    partner_link = State()
     image = State()
     winners_count = State()
     deadline = State()

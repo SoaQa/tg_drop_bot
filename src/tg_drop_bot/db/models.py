@@ -60,6 +60,9 @@ class Giveaway(Base, TimestampMixin):
     post_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     post_text_entities: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, nullable=True)
     terms_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    required_chats: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, default=list, server_default=text("'[]'::jsonb"), nullable=False,
+    )
     image_file_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
     winners_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

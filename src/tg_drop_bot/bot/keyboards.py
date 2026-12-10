@@ -88,7 +88,10 @@ def draft_conditions_keyboard() -> InlineKeyboardMarkup:
                     text="Подписчики канала",
                     callback_data=f"draft:condition:{CHANNEL_SUBSCRIPTION_CONDITION}",
                 )
-            ]
+            ],
+            [InlineKeyboardButton(text="Добавить подписку на канал партнёра",
+                                  callback_data="draft:condition:partners")],
+            [InlineKeyboardButton(text="Продолжить", callback_data="draft:condition:done")],
         ]
     )
 
@@ -183,6 +186,9 @@ def giveaway_card_keyboard(giveaway: Giveaway) -> InlineKeyboardMarkup:
             ]
         )
     elif giveaway.status == "draft":
+        rows.append([InlineKeyboardButton(
+            text="Каналы партнёров", callback_data=f"partner:open:{giveaway.id}",
+        )])
         rows.insert(
             0,
             [
