@@ -44,6 +44,7 @@ async def admit_start(
     update_id: int,
     received_at: datetime,
     allow_new: Callable[[], Awaitable[bool]],
+    retry_after_seconds: int = 5,
 ) -> Admission:
     giveaway = await lock_giveaway_intake(session, giveaway_id)
     if giveaway is None:
@@ -59,11 +60,23 @@ async def admit_start(
             ParticipationFlow.giveaway_id == giveaway_id, ParticipationFlow.user_id == user.id
         )
     )
+    resume_game = bool(
+        flow is not None and flow.status == "game"
+        and flow.expires_at and flow.expires_at > received_at
+    )
     if flow is not None:
         if flow.status == "waiting" or (
-            flow.status in ("captcha", "game") and flow.expires_at and flow.expires_at > received_at
+            flow.status == "captcha" and flow.expires_at and flow.expires_at > received_at
         ):
             return "duplicate"
+        if resume_game:
+            last_start = await session.scalar(
+                select(ParticipationJob.received_at)
+                .where(ParticipationJob.flow_id == flow.id, ParticipationJob.kind == "start")
+                .order_by(ParticipationJob.received_at.desc()).limit(1)
+            )
+            if last_start and received_at < last_start + timedelta(seconds=retry_after_seconds):
+                return "duplicate"
         if flow.cooldown_until and flow.cooldown_until > received_at:
             return "cooldown"
         if await session.scalar(
@@ -81,6 +94,9 @@ async def admit_start(
         )
         session.add(flow)
         await session.flush()
+    elif resume_game:
+        # Recheck subscriptions and resend the same attempt, without resetting its budget or TTL.
+        flow.user_profile = profile
     else:
         flow.user_profile = profile
         flow.status = "waiting"

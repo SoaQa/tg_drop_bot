@@ -46,6 +46,78 @@ pytestmark = pytest.mark.skipif(
 SECRET = "queue-test-secret"
 
 
+@pytest.mark.parametrize("still_subscribed", [False, True])
+async def test_active_game_retry_rechecks_subscriptions_without_replacing_attempt(
+    giveaway_db, still_subscribed,
+) -> None:
+    sessions, giveaway_id = giveaway_db
+    settings = Settings(
+        PARTICIPATION_QUEUE_ENABLED=True, FROG_GAME_ENABLED=True,
+        APP_SECRET_KEY=SECRET, WEBHOOK_URL="https://example.test",
+    )
+    bot = AsyncMock(spec=Bot)
+    bot.get_chat_member.return_value.status = "member"
+    user = User(id=4242, is_bot=False, first_name="Повторный вход")
+    base_id = uuid4().int % 10**15
+    allow = AsyncMock(return_value=True)
+    async with sessions.begin() as session:
+        giveaway = await session.get(Giveaway, giveaway_id)
+        assert giveaway is not None
+        giveaway.required_chats = [{
+            "chat_id": -100456, "title": "Партнёр", "url": "https://t.me/soaq2",
+        }]
+        assert await admit_start(
+            session, giveaway_id=giveaway_id, user=user, update_id=base_id,
+            received_at=utc_now() - timedelta(seconds=10), allow_new=allow,
+        ) == "accepted"
+        first_id = await session.scalar(select(ParticipationJob.id).where(
+            ParticipationJob.update_id == base_id))
+        assert first_id is not None
+    await process_participation_job(sessions, bot, settings, first_id)
+    async with sessions.begin() as session:
+        flow = await session.scalar(select(ParticipationFlow).where(
+            ParticipationFlow.giveaway_id == giveaway_id))
+        assert flow is not None and flow.status == "game"
+        previous = flow.challenge_id, flow.expires_at, flow.captcha_sent_at
+        assert await admit_start(
+            session, giveaway_id=giveaway_id, user=user, update_id=base_id + 1,
+            received_at=utc_now(), allow_new=allow,
+        ) == "accepted"
+        assert (flow.challenge_id, flow.expires_at, flow.captcha_sent_at) == previous
+        assert await admit_start(
+            session, giveaway_id=giveaway_id, user=user, update_id=base_id + 2,
+            received_at=utc_now(), allow_new=allow,
+        ) == "duplicate"
+        second_id = await session.scalar(select(ParticipationJob.id).where(
+            ParticipationJob.update_id == base_id + 1))
+        assert second_id is not None
+
+    async def current_membership(*, chat_id, user_id):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            status="member" if chat_id != -100456 or still_subscribed else "left"
+        )
+
+    bot.get_chat_member.side_effect = current_membership
+    bot.send_message.reset_mock()
+    await process_participation_job(sessions, bot, settings, second_id)
+    bot.send_message.assert_awaited_once()
+    if still_subscribed:
+        assert "reply_markup" in bot.send_message.call_args.kwargs
+    else:
+        assert "https://t.me/soaq2" in bot.send_message.call_args.args[1]
+    async with sessions() as session:
+        flow = await session.scalar(select(ParticipationFlow).where(
+            ParticipationFlow.giveaway_id == giveaway_id))
+        assert flow is not None
+        if still_subscribed:
+            assert flow.status == "game"
+            assert (flow.challenge_id, flow.expires_at, flow.captcha_sent_at) == previous
+        else:
+            assert flow.status == "done" and flow.challenge_id is None
+
+
 @pytest.fixture
 async def giveaway_db() -> AsyncIterator[tuple[async_sessionmaker[AsyncSession], int]]:
     engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
