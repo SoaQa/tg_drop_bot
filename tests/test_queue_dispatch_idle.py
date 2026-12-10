@@ -17,6 +17,24 @@ from tg_drop_bot.services.participation_worker import (
 )
 
 
+@pytest.mark.parametrize("requested,expected", [(5000, 100), (1000, 100), (50, 50)])
+def test_redis_consumer_caps_idle_wait_without_changing_prefetch(
+    monkeypatch, requested, expected,
+):
+    from unittest.mock import Mock
+
+    from dramatiq.brokers.redis import RedisBroker
+
+    from tg_drop_bot.queue_worker import ResponsiveRedisBroker
+
+    consume = Mock(return_value=object())
+    monkeypatch.setattr(RedisBroker, "consume", consume)
+    broker = object.__new__(ResponsiveRedisBroker)
+    result = broker.consume("participation_start", prefetch=12, timeout=requested)
+    assert result is consume.return_value
+    consume.assert_called_once_with("participation_start", prefetch=12, timeout=expected)
+
+
 async def test_empty_dispatch_skips_both_lease_queries(monkeypatch):
     from tg_drop_bot import queue_worker
 

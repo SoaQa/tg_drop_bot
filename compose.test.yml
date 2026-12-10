@@ -62,7 +62,7 @@ services:
       timeout: 5s
       retries: 6
     mem_limit: 256m
-    cpus: 0.35
+    cpus: 0.75
   worker:
     <<: *test-runtime
     profiles: [participation-queue]
@@ -70,8 +70,8 @@ services:
     depends_on:
       frog_bot:
         condition: service_healthy
-    mem_limit: 192m
-    cpus: 0.20
+    mem_limit: 256m
+    cpus: 0.50
 networks:
   internal:
     internal: true

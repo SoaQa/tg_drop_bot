@@ -1,12 +1,34 @@
 from __future__ import annotations
 
 import logging
+from time import perf_counter
 
 from aiogram import Bot
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware, NextRequestMiddlewareType
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
+from aiogram.methods.base import Response, TelegramMethod, TelegramType
 
 logger = logging.getLogger(__name__)
+
+
+class TelegramRequestTiming(BaseRequestMiddleware):
+    """Measure slow API requests without logging recipient IDs, payloads or credentials."""
+
+    async def __call__(
+        self, make_request: NextRequestMiddlewareType[TelegramType], bot: Bot,
+        method: TelegramMethod[TelegramType],
+    ) -> Response[TelegramType]:
+        started = perf_counter()
+        try:
+            return await make_request(bot, method)
+        finally:
+            elapsed = perf_counter() - started
+            if elapsed >= 0.5:
+                logger.warning(
+                    "Slow Telegram API method=%s duration_ms=%.0f",
+                    type(method).__name__, elapsed * 1000,
+                )
 
 VALID_MEMBER_STATUSES = {
     ChatMemberStatus.CREATOR.value,

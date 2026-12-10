@@ -28,10 +28,20 @@ from tg_drop_bot.services.participation_worker import (
     defer_participation_job,
     process_participation_job,
 )
+from tg_drop_bot.services.telegram import TelegramRequestTiming
 
 logger = logging.getLogger(__name__)
+
+
+class ResponsiveRedisBroker(RedisBroker):
+    """Keep idle Redis backoff short; worker threads still block on real queues."""
+
+    def consume(self, queue_name: str, prefetch: int = 1, timeout: int = 5000):
+        return super().consume(queue_name, prefetch=prefetch, timeout=min(timeout, 100))
+
+
 settings = Settings()
-broker = RedisBroker(
+broker = ResponsiveRedisBroker(
     url=settings.redis_url,
     namespace="giveaway",
     socket_timeout=2,
@@ -66,6 +76,7 @@ class WorkerRequestBudget(BaseRequestMiddleware):
 def worker_runtime() -> tuple[async_sessionmaker[AsyncSession], Bot]:
     session = AiohttpSession(timeout=10)
     session.middleware(WorkerRequestBudget(ParticipationLimits(settings)))
+    session.middleware(TelegramRequestTiming())
     return create_session_factory(settings), Bot(
         settings.bot_token, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML)
     )

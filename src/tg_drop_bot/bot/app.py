@@ -23,6 +23,7 @@ from tg_drop_bot.queue_worker import dispatch_participation_jobs
 from tg_drop_bot.services.participation_limits import ParticipationLimits
 from tg_drop_bot.services.rate_limit import RedisRateLimiter
 from tg_drop_bot.services.scheduler import GiveawayScheduler
+from tg_drop_bot.services.telegram import TelegramRequestTiming
 
 
 async def run_bot() -> None:
@@ -34,6 +35,7 @@ async def run_bot() -> None:
         token=settings.bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+    bot.session.middleware(TelegramRequestTiming())
     session_factory = create_session_factory(settings)
     storage = (
         RedisStorage.from_url(settings.redis_url, state_ttl=3600, data_ttl=3600)
