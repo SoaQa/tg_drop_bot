@@ -66,6 +66,7 @@ async def test_failed_partner_draw_rolls_back_partial_exclusions(monkeypatch) ->
             session.add(giveaway)
             await session.flush()
             people = [Participant(giveaway_id=giveaway.id, user_id=i,
+                                  captcha_passed_at=utc_now() - timedelta(hours=1),
                                   joined_at=utc_now() - timedelta(hours=1)) for i in [51, 52]]
             session.add_all(people)
             await session.flush()
