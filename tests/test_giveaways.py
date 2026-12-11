@@ -463,6 +463,11 @@ async def test_resume_unfinished_results_retries_announcement(monkeypatch) -> No
     monkeypatch.setattr(giveaways, "list_winner_participants", fake_list_winner_participants)
     monkeypatch.setattr(giveaways, "publish_giveaway_results", fake_publish)
 
+    async def fake_get_giveaway(session, giveaway_id):
+        return giveaway
+
+    monkeypatch.setattr(giveaways, "get_giveaway", fake_get_giveaway)
+
     session = FakeSession(execute_result=FakeResult())
 
     resumed = await giveaways.resume_unfinished_results(

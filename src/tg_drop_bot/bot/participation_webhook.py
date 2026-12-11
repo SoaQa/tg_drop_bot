@@ -78,7 +78,9 @@ class ParticipationWebhook(SimpleRequestHandler):
         callback = update.callback_query
         if callback:
             payload = {"method": "answerCallbackQuery", "callback_query_id": callback.id}
-            if text and await self.limits.allow_notice(user_id):
+            if outcome == "duplicate":
+                payload["text"] = "Запрос уже принят. Подождите несколько секунд."
+            elif text and await self.limits.allow_notice(user_id):
                 payload["text"] = text
             elif outcome == "overloaded":
                 await self.limits.queue_notice(user_id, OVERLOADED)
@@ -184,6 +186,7 @@ class ParticipationWebhook(SimpleRequestHandler):
                     update_id=update.update_id,
                     received_at=received_at,
                     allow_new=allows_new,
+                    retry_after_seconds=settings.rate_limit_participate_seconds,
                 )
             else:
                 outcome = await admit_captcha_action(

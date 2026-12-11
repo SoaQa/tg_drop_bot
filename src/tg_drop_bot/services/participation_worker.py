@@ -114,6 +114,9 @@ async def issue_captcha(
     if settings.frog_game_enabled:
         from tg_drop_bot.services.frog_web import game_keyboard
 
+        active_attempt = (
+            flow.status == "game" and flow.expires_at is not None and flow.expires_at > utc_now()
+        )
         instructions = (
             "Чтобы подтвердить участие, пройдите лёгкую игру. "
             "Сложный режим доступен после регистрации."
@@ -129,6 +132,8 @@ async def issue_captcha(
             )
         except (TelegramForbiddenError, TelegramBadRequest):
             close_flow(flow)
+            return None
+        if active_attempt:
             return None
         delivered_at = utc_now()
         flow.status = "game"

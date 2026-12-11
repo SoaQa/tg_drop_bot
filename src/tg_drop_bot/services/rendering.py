@@ -4,6 +4,7 @@ import html
 
 from tg_drop_bot.config import Settings
 from tg_drop_bot.db.models import Giveaway, KnownChannel, Participant
+from tg_drop_bot.services.conditions import subscription_terms_html
 from tg_drop_bot.services.dates import format_admin_datetime
 from tg_drop_bot.services.post_formatting import render_description
 
@@ -64,7 +65,7 @@ def render_giveaway_post(
     ):
         parts.append(render_description(giveaway))
     if giveaway.terms_text:
-        parts.extend(["", "<b>Условия участия</b>", html.escape(giveaway.terms_text)])
+        parts.extend(["", "<b>Условия участия</b>", subscription_terms_html(giveaway)])
     if participants_count is not None:
         parts.extend(["", f"<b>Участников:</b> {participants_count}"])
     parts.extend(
@@ -96,6 +97,7 @@ def render_giveaway_card(giveaway: Giveaway, settings: Settings, participants_co
             f"Название: {html.escape(giveaway_title(giveaway))}",
             f"Статус: <b>{html.escape(status)}</b>",
             f"Канал: {html.escape(channel_name)}",
+            f"Условия: {subscription_terms_html(giveaway)}",
             f"Описание: {render_description(giveaway) if giveaway.post_text else 'не задано'}",
             f"Дедлайн: {format_admin_datetime(giveaway.deadline_at, settings.timezone)}",
             f"Участников: {participants_count}",
