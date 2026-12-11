@@ -32,7 +32,7 @@ from tg_drop_bot.config import Settings
 from tg_drop_bot.db.models import Giveaway, KnownChannel
 from tg_drop_bot.services.access import can_manage_giveaway, is_admin
 from tg_drop_bot.services.conditions import CHANNEL_SUBSCRIPTION_CONDITION, condition_label
-from tg_drop_bot.services.dates import parse_admin_deadline, utc_now
+from tg_drop_bot.services.dates import deadline_example, parse_admin_deadline, utc_now
 from tg_drop_bot.services.giveaways import (
     GIVEAWAY_TITLE_LIMIT,
     PublishGiveawayError,
@@ -207,10 +207,13 @@ async def draft_condition_selected(
 
 
 @router.callback_query(DraftStates.image, F.data == "draft:image:skip")
-async def draft_image_skip(callback: CallbackQuery, state: FSMContext) -> None:
+async def draft_image_skip(
+    callback: CallbackQuery, state: FSMContext, settings: Settings,
+) -> None:
     await state.set_state(DraftStates.deadline)
     await callback.message.answer(
-        "Введите дедлайн в формате ДД.ММ.ГГГГ ЧЧ:ММ, например 25.06.2026 18:30."
+        "Введите дедлайн в формате ДД.ММ.ГГГГ ЧЧ:ММ, "
+        f"например {deadline_example(settings.timezone)}."
     )
     await callback.answer()
 
@@ -234,7 +237,8 @@ async def draft_image(
     await session.commit()
     await state.set_state(DraftStates.deadline)
     await message.answer(
-        "Введите дедлайн в формате ДД.ММ.ГГГГ ЧЧ:ММ, например 25.06.2026 18:30."
+        "Введите дедлайн в формате ДД.ММ.ГГГГ ЧЧ:ММ, "
+        f"например {deadline_example(settings.timezone)}."
     )
 
 
@@ -277,7 +281,7 @@ async def draft_deadline(
     try:
         deadline = parse_admin_deadline(message.text or "", settings.timezone)
     except ValueError:
-        await message.answer("Дата не распознана. Пример: 25.06.2026 18:30.")
+        await message.answer(f"Дата не распознана. Пример: {deadline_example(settings.timezone)}.")
         return
     if deadline <= utc_now():
         await message.answer("Дедлайн должен быть в будущем.")
@@ -585,7 +589,10 @@ async def edit_field_start(
         "title": ("Введите новое название розыгрыша.", EditStates.title),
         "text": ("Введите новое описание розыгрыша.", EditStates.text),
         "terms": ("Выберите новое условие участия.", EditStates.terms),
-        "deadline": ("Введите новый дедлайн в формате ДД.ММ.ГГГГ ЧЧ:ММ.", EditStates.deadline),
+        "deadline": (
+            "Введите новый дедлайн в формате ДД.ММ.ГГГГ ЧЧ:ММ, "
+            f"например {deadline_example(settings.timezone)}.", EditStates.deadline,
+        ),
         "winners": ("Введите новое количество победителей.", EditStates.winners),
         "image": ("Отправьте новую картинку.", EditStates.image),
     }
@@ -733,7 +740,7 @@ async def edit_deadline(
     try:
         deadline = parse_admin_deadline(message.text or "", settings.timezone)
     except ValueError:
-        await message.answer("Дата не распознана. Пример: 25.06.2026 18:30.")
+        await message.answer(f"Дата не распознана. Пример: {deadline_example(settings.timezone)}.")
         return
     if deadline <= utc_now():
         await message.answer("Дедлайн должен быть в будущем.")
